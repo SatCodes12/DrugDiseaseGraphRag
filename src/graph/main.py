@@ -21,7 +21,7 @@ from src.graph.print_graph import print_graph
 
 async def _run(drug_name: str) -> None:
     builder = GraphBuilder()
-    graph, norm = await builder.build(drug_name)
+    graph, norm, _all_docs = await builder.build(drug_name, fetch_literature=False)
 
     print(f"Drug query: '{drug_name}'")
     print(f"Resolved -> preferred_name={norm.preferred_name}, chembl_id={norm.chembl_id}, "

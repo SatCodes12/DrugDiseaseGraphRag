@@ -10,6 +10,7 @@ the data came from.
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 from enum import Enum
 
@@ -29,6 +30,7 @@ class EvidenceSource(str, Enum):
     CHEMBL = "chembl"
     REACTOME = "reactome"
     DISGENET = "disgenet"
+    PUBMED = "pubmed"
 
 
 class EvidenceType(str, Enum):
@@ -41,6 +43,7 @@ class EvidenceType(str, Enum):
     MECHANISM_OF_ACTION = "mechanism_of_action"
     DRUG_GENE_INTERACTION = "drug_gene_interaction"
     GENE_DISEASE_ASSOCIATION = "gene_disease_association"
+    LITERATURE = "literature"
 
 
 # ------------------------------------------------------------------
@@ -51,8 +54,10 @@ class Citation(BaseModel):
     """A single literature or database reference."""
 
     pmid: str | None = None
+    doi: str | None = None
     url: str | None = None
     title: str | None = None
+    year: int | None = None
 
 
 class EvidenceDocument(BaseModel):
@@ -82,4 +87,32 @@ class EvidenceDocument(BaseModel):
         description="Extra source-specific fields (action_type, phase, pathway_id, ...)",
     )
 
+    doc_id: str = Field(
+        default="",
+        description=(
+            "Stable id, sha256(source, record_key, text). Assigned by "
+            "assign_doc_id() once fetched -- see hybrid-graphrag-architecture.md §3.1. "
+            "The same record fetched twice gets the same id."
+        ),
+    )
+
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+def assign_doc_id(doc: EvidenceDocument) -> str:
+    """Compute and set ``doc.doc_id`` in place, returning it.
+
+    ``record_key`` prefers the citation PMID (stable across refetches),
+    falling back to a PharmGKB/source-specific id in ``metadata``, then to
+    nothing -- in which case the id is keyed on source+text alone, which is
+    still stable for a fixed API response.
+    """
+    record_key = (
+        doc.citation.pmid
+        or doc.metadata.get("pharmgkb_id")
+        or doc.metadata.get("pathway_id")
+        or ""
+    )
+    raw = f"{doc.source.value}|{record_key}|{doc.text}"
+    doc.doc_id = "d:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    return doc.doc_id

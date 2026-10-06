@@ -27,8 +27,9 @@ from src.data.ncbi_gene import NCBIGeneClient
 from src.data.normalizer import DrugNormalizer, NormalizedDrug
 from src.data.opentargets import OpenTargetsClient
 from src.data.pharmgkb import PharmGKBClient
+from src.data.pubmed import PubMedClient
 from src.data.reactome import ReactomeClient
-from src.schemas.evidence import EvidenceDocument, EvidenceSource, EvidenceType
+from src.schemas.evidence import EvidenceDocument, EvidenceSource, EvidenceType, assign_doc_id
 from src.schemas.graph import EdgeType, Entity, EntityType, GraphEdge, coerce_edge_type
 
 logger = logging.getLogger(__name__)
@@ -86,8 +87,11 @@ class GraphBuilder:
         self._reactome = ReactomeClient(self._settings)
         self._ncbi_gene = NCBIGeneClient(self._settings)
         self._disgenet = DisGeNETClient(self._settings)
+        self._pubmed = PubMedClient(self._settings)
 
-    async def build(self, drug_name: str) -> tuple[KnowledgeGraph, NormalizedDrug]:
+    async def build(
+        self, drug_name: str, *, fetch_literature: bool = True
+    ) -> tuple[KnowledgeGraph, NormalizedDrug, list[EvidenceDocument]]:
         # Step 1: normalize the free-text drug name to canonical IDs.
         norm = await self._normalizer.normalize(drug_name)
         chembl_id = norm.chembl_id
@@ -159,9 +163,24 @@ class GraphBuilder:
 
         logger.info("Fetched %d raw evidence docs for %s", len(all_docs), preferred_name)
 
-        # Step 4: normalize evidence documents into a deduplicated graph.
+        # Step 4: normalize the structured-fact subset into a deduplicated graph.
+        # (PubMed contributes prose only -- see architecture §3.3 -- so it must
+        # not be part of this call or it would need graph-side handling too.)
         graph = self._normalize_to_graph(preferred_name, norm, all_docs)
-        return graph, norm
+
+        # Step 5: literature is fetched after the graph is built and is never
+        # written to it -- it is vector-only evidence (architecture §5.1).
+        if fetch_literature:
+            pubmed_docs = await _safe_fetch(
+                self._pubmed.search_and_fetch(preferred_name, chembl_id, max_results=20),
+                "pubmed",
+            )
+            all_docs.extend(pubmed_docs)
+
+        for doc in all_docs:
+            assign_doc_id(doc)
+
+        return graph, norm, all_docs
 
     # ------------------------------------------------------------------
     # Normalization: EvidenceDocument[] -> entities + edges

@@ -40,3 +40,20 @@ class Settings(BaseSettings):
     neo4j_username: str = ""
     neo4j_password: str = ""
     neo4j_database: str = "neo4j"
+
+    # -- Vector store (Qdrant Cloud free tier: 1 node, 1GiB RAM, 4GiB disk,
+    # 0.5 vCPU -- see hybrid-graphrag-architecture.md §5. The store must run
+    # with vectors/HNSW graph on disk and quantized, never RAM-resident.) ---
+    qdrant_cluster_endpoint: str = ""
+    qdrant_api_key: str = ""
+    qdrant_collection: str = "evidence_hybrid"
+    dense_model_query: str = "ncbi/MedCPT-Query-Encoder"
+    dense_model_doc: str = "ncbi/MedCPT-Article-Encoder"
+    dense_vector_size: int = 768
+    sparse_model: str = "naver/splade-cocondenser-ensembledistil"
+    chunk_size: int = Field(default=400, description="Word chunk size for evidence docs")
+    chunk_overlap: int = Field(default=50, description="Overlap between chunks, in words")
+    rrf_k: int = Field(default=60, description="RRF fusion constant")
+    qdrant_prefetch_limit: int = Field(
+        default=25, description="Candidates to prefetch per index before RRF fusion"
+    )

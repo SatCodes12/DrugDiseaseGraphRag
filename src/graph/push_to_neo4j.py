@@ -32,7 +32,7 @@ async def _run(drug_name: str) -> None:
     settings = Settings()
 
     builder = GraphBuilder(settings)
-    graph, norm = await builder.build(drug_name)
+    graph, norm, _all_docs = await builder.build(drug_name, fetch_literature=False)
 
     print(f"Drug query: '{drug_name}'")
     print(
