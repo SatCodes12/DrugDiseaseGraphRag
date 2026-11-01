@@ -48,8 +48,8 @@ A GPU is not required. SPLADE encoding on CPU is slow on the first run.
 ## Installation
 
 ```bash
-git clone <repository-url>
-cd <project-folder>
+git clone https://github.com/SatCodes12/DrugDiseaseGraphRag.git
+cd DrugDiseaseGraphRag
 ```
 
 ### With uv (recommended)
