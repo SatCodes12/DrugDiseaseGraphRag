@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 
 from src.graph.builder import GraphBuilder
 from src.schemas.evidence import EvidenceDocument
+from src.vector.entity_tagger import EntityTagger
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,7 @@ def chunk_evidence(
     documents: list[EvidenceDocument],
     chunk_size: int = 400,
     chunk_overlap: int = 50,
+    tagger: EntityTagger | None = None,
 ) -> list[EvidenceChunk]:
     """Split vector-eligible evidence documents into indexable chunks.
 
@@ -82,6 +84,17 @@ def chunk_evidence(
         target_id = GraphBuilder._target_id(doc)
         disease_id = GraphBuilder._disease_id(doc)
 
+        target_ids = {target_id} if target_id else set()
+        disease_ids = {disease_id} if disease_id else set()
+        edge_ids: set[str] = set()
+        tag_methods: dict[str, str] = {}
+        if tagger is not None:
+            tags = tagger.tag(doc)
+            target_ids |= tags.target_ids
+            disease_ids |= tags.disease_ids
+            edge_ids = tags.edge_ids
+            tag_methods = tags.methods
+
         for chunk_idx, part in enumerate(parts):
             chunk_id = _deterministic_id(doc.doc_id, chunk_idx)
 
@@ -93,8 +106,10 @@ def chunk_evidence(
                 "pmid": doc.citation.pmid or "",
                 "year": doc.citation.year or 0,
                 "drug_ids": [drug_id],
-                "target_ids": [target_id] if target_id else [],
-                "disease_ids": [disease_id] if disease_id else [],
+                "target_ids": sorted(target_ids),
+                "disease_ids": sorted(disease_ids),
+                "edge_ids": sorted(edge_ids),
+                "tag_methods": tag_methods,
                 "chunk_index": chunk_idx,
                 "total_chunks": len(parts),
                 "text": part,

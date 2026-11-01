@@ -19,6 +19,9 @@ dependencies = [
     "transformers>=4.46",
     "torch>=2.5",
     "numpy>=1.26",
+    "pydantic-ai[groq]>=2.54.0",
+    "rapidfuzz>=3.14.6",
+    "tabulate>=0.10.0",
 ]
 
 [tool.uv]

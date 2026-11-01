@@ -40,6 +40,14 @@ _BASE = "https://api.disgenet.com/api/v1/gda/summary"
 _SOURCE = "CURATED"
 _MIN_SCORE = 0.3
 _MAX_ASSOCIATIONS_PER_GENE = 5
+# Hard ceiling across all of a drug's genes: the per-gene cap alone still lets
+# a many-target drug add (targets x 5) Target->Disease edges. Highest scores win.
+_MAX_ASSOCIATIONS_PER_DRUG = 30
+
+# One request with ~100 gene IDs is rejected (HTTP 413); 40 was accepted when
+# probed, so stay well under that. Results page at 100 rows, 0-indexed.
+_GENE_BATCH_SIZE = 25
+_MAX_PAGES_PER_BATCH = 10
 
 
 class DisGeNETClient:
@@ -64,6 +72,29 @@ class DisGeNETClient:
         )
         resp.raise_for_status()
         return resp.json()
+
+    async def _fetch_batch(self, client: httpx.AsyncClient, gene_ids: list[int]) -> list[dict]:
+        """All GDA rows for one batch of genes, following the API's 0-indexed paging."""
+        rows: list[dict] = []
+        for page in range(_MAX_PAGES_PER_BATCH):
+            result = await self._get_json(
+                client,
+                {
+                    "gene_ncbi_id": ",".join(str(gid) for gid in gene_ids),
+                    "source": _SOURCE,
+                    "min_score": str(_MIN_SCORE),
+                    "order_by": "score",
+                    "order": "DESC",
+                    "page_number": str(page),
+                },
+            )
+            payload = result.get("payload", result) if isinstance(result, dict) else result
+            page_rows = payload if isinstance(payload, list) else payload.get("results", [])
+            rows.extend(page_rows)
+            total = result.get("paging", {}).get("totalElements", 0) if isinstance(result, dict) else 0
+            if not page_rows or len(rows) >= total:
+                break
+        return rows
 
     async def fetch(
         self,
@@ -90,23 +121,19 @@ class DisGeNETClient:
             return docs
 
         ncbi_id_to_symbol = {v: k for k, v in gene_ncbi_ids.items()}
-        params = {
-            "gene_ncbi_id": ",".join(str(gid) for gid in ncbi_id_to_symbol),
-            "source": _SOURCE,
-            "min_score": str(_MIN_SCORE),
-            "order_by": "score",
-            "order": "DESC",
-        }
+        all_ids = list(ncbi_id_to_symbol)
 
+        items: list[dict] = []
         async with cached_async_client(self._settings) as client:
-            try:
-                result = await self._get_json(client, params)
-            except httpx.HTTPStatusError as exc:
-                logger.warning("DisGeNET: request failed (%s)", exc.response.status_code)
-                return docs
-
-        payload = result.get("payload", result) if isinstance(result, dict) else result
-        items = payload if isinstance(payload, list) else payload.get("results", [])
+            for start in range(0, len(all_ids), _GENE_BATCH_SIZE):
+                batch = all_ids[start : start + _GENE_BATCH_SIZE]
+                try:
+                    items.extend(await self._fetch_batch(client, batch))
+                except httpx.HTTPStatusError as exc:
+                    logger.warning(
+                        "DisGeNET: batch %d-%d failed (%s)",
+                        start, start + len(batch), exc.response.status_code,
+                    )
 
         per_gene_count: dict[int, int] = {}
         for assoc in items:
@@ -156,6 +183,10 @@ class DisGeNETClient:
                     },
                 )
             )
+
+        if len(docs) > _MAX_ASSOCIATIONS_PER_DRUG:
+            docs.sort(key=lambda d: d.score or 0.0, reverse=True)
+            docs = docs[:_MAX_ASSOCIATIONS_PER_DRUG]
 
         logger.info(
             "DisGeNET: fetched %d gene-disease association docs for %s (%d genes queried)",

@@ -125,6 +125,30 @@ Wrote 208 entities and 226 edges to Neo4j database 'ed99eeaf'.
 Indexed 23 chunks into Qdrant collection 'evidence_hybrid' (total points now: 23, points for DRUG:CHEMBL25: 23).
 ```
 
+## Querying a drug (the retrieval agent)
+
+Once a drug has been pushed via `push_hybrid` (above), ask the agent what
+diseases it's predicted to be relevant for:
+
+```bash
+uv run python -m src.agents.cli "aspirin"
+# optional: uv run python -m src.agents.cli "aspirin" --top-n 10 --model gpt-4.1
+```
+
+This runs the staged retrieval pipeline from `agent-architecture.md` §2
+(Overview -> ProposePaths -> GatherEvidence -> OpenSearch -> Synthesize ->
+SelfCheck): it proposes `Drug -> Target -> Disease` paths from Neo4j, pulls
+Qdrant literature evidence for each one, has GPT-4.1 (`OPENAI_API_KEY`
+required in `.env`) synthesize a `DrugDiseasePrediction`, and verifies every
+cited PMID and `graph_edge_id` before printing. Output is a confidence-sorted
+table of the top-N predicted associations plus a CTD ground-truth evaluation
+(Precision/Recall@1/@10, ROC-AUC, groundedness, citation validity) — see
+`agent-architecture.md` §7. The first CTD run downloads
+`CTD_chemicals_diseases.tsv.gz` (~tens of MB) into `data/`.
+
+If the drug was never pushed to Neo4j, the agent still runs — the graph step
+just comes back empty and it falls back to an open Qdrant literature search.
+
 ## Notes
 
 - Each node gets exactly one label matching its type (`Drug`, `Target`,

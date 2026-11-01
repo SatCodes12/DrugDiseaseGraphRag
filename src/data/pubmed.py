@@ -182,6 +182,12 @@ class PubMedClient:
 
             full_text = f"{title}. {abstract}" if title else abstract
 
+            mesh_terms = [
+                el.text.strip()
+                for el in article.findall(".//MeshHeadingList/MeshHeading/DescriptorName")
+                if el.text and el.text.strip()
+            ]
+
             docs.append(
                 EvidenceDocument(
                     text=full_text,
@@ -196,6 +202,7 @@ class PubMedClient:
                     ),
                     drug_name=drug_name,
                     drug_chembl_id=chembl_id,
+                    metadata={"mesh_terms": mesh_terms} if mesh_terms else {},
                 )
             )
 

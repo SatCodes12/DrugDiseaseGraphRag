@@ -1,0 +1,48 @@
+Pipeline stages:
+  - Overview: resolved 'aspirin' -> DRUG:CHEMBL25 (from graph, no external API calls)
+  - Overview: 109 targets, 216 reachable diseases, 9 pathways
+  - Overview: 50 known indications (direct Drug->Disease edges) fetched
+  - ProposePaths: 8 candidate paths kept
+  - GatherEvidence: fetched literature for 8 paths (0 came back with no hits)
+  - Synthesize: produced initial DrugDiseasePrediction
+  - AssessAnswers: inhibition paths found for 3/13 answers
+  - AssessAnswers: 13 assessments applied
+  - Done in 65.2s
+
+Top 10 predicted associations for 'ASPIRIN' (by confidence):
+
+|   # | Disease                                             |   Confidence | Predicted   |   #Chains |   Graph-grounded edges | Known indication   | PMIDs   |
+|-----|-----------------------------------------------------|--------------|-------------|-----------|------------------------|--------------------|---------|
+|   1 | myocardial infarction                               |         1    | yes         |         1 |   1 | yes                |         |
+|   2 | cerebral infarction                                 |         1    | yes         |         1 |   1 | yes                |         |
+|   3 | arterial thrombosis                                 |         1    | yes         |         1 |   1 | yes                |         |
+|   4 | angina unstable                                     |         1    | yes         |         1 |   1 | yes                |         |
+|   5 | venous thromboembolism                              |         0.85 | yes         |         1 |   2 | no                 |         |
+|   6 | venous thrombosis                                   |         0.85 | yes         |         1 |   2 | no                 |         |
+|   7 | thromboembolism                                     |         0.8  | yes         |         1 |   2 | no                 |         |
+|   8 | pulmonary embolism                                  |         0.8  | yes         |         1 |   2 | no                 |         |
+|   9 | deep vein thrombosis                                |         0.7  | yes         |         1 |   1 | yes                |         |
+|  10 | palmoplantar keratoderma, nonepidermolytic, focal 2 |         0.1  | no          |         1 |   2 | no                 |         |
+
+SelfCheck:
+  Graph edges cited: 16 (16 verified, 0 invalid)
+  PMIDs cited: 0 (0 valid, 0 invalid)
+  Groundedness: 1.00
+  Citation validity: n/a (no PMID citations)
+  Synthesize->SelfCheck retries used: 0
+INFO src.evaluation.ctd: CTD loaded: 109737 records, 7205 drugs with therapeutic evidence
+
+CTD evaluation (147 ground-truth therapeutic associations in CTD):
+| Metric                     | Value   |
+|----------------------------|---------|
+| Precision@1                | 1.000   |
+| Precision@10               | 0.667   |
+| Recall@1                   | 0.007   |
+| Recall@10                  | 0.048   |
+| ROC-AUC                    | 0.881   |
+| CTD matches via MeSH ID    | 0       |
+| CTD matches via fuzzy name | 6       |
+| Groundedness               | 1.00    |
+| Citation validity          | n/a     |
+
+  True positives in top 10: myocardial infarction, cerebral infarction, angina unstable, venous thromboembolism, venous thrombosis, thromboembolism

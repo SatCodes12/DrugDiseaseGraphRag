@@ -43,7 +43,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Payload fields the retrieval tools (architecture §7.1) actually filter on.
-_KEYWORD_INDEX_FIELDS = ["doc_id", "source", "drug_ids", "target_ids", "disease_ids"]
+_KEYWORD_INDEX_FIELDS = ["doc_id", "source", "drug_ids", "target_ids", "disease_ids", "edge_ids"]
+_ENTITY_ID_FIELDS = ("drug_ids", "target_ids", "disease_ids")
 
 
 @dataclass
@@ -115,6 +116,7 @@ class HybridVectorStore:
         """Create the hybrid collection (free-tier-tuned) if missing."""
         if self._client.collection_exists(self._collection_name):
             logger.info("Collection '%s' already exists.", self._collection_name)
+            self._ensure_payload_indexes()
             return
 
         self._client.create_collection(
@@ -141,12 +143,7 @@ class HybridVectorStore:
             },
             hnsw_config=models.HnswConfigDiff(on_disk=True),
         )
-        for field_name in _KEYWORD_INDEX_FIELDS:
-            self._client.create_payload_index(
-                collection_name=self._collection_name,
-                field_name=field_name,
-                field_schema=models.PayloadSchemaType.KEYWORD,
-            )
+        self._ensure_payload_indexes()
         logger.info(
             "Created collection '%s' (dense=%d-d Cosine, int8-quantized, on-disk; "
             "sparse=SPLADE+IDF, on-disk; %d keyword payload indexes).",
@@ -154,6 +151,20 @@ class HybridVectorStore:
             self._dense_size,
             len(_KEYWORD_INDEX_FIELDS),
         )
+
+    def _ensure_payload_indexes(self) -> None:
+        """Create any keyword payload index that is missing (idempotent), so a
+        collection created before a field was added (e.g. ``edge_ids``) is upgraded
+        in place instead of needing to be rebuilt."""
+        existing = set(self._client.get_collection(self._collection_name).payload_schema or {})
+        for field_name in _KEYWORD_INDEX_FIELDS:
+            if field_name in existing:
+                continue
+            self._client.create_payload_index(
+                collection_name=self._collection_name,
+                field_name=field_name,
+                field_schema=models.PayloadSchemaType.KEYWORD,
+            )
 
     def delete_collection(self) -> None:
         self._client.delete_collection(self._collection_name)
@@ -225,28 +236,43 @@ class HybridVectorStore:
         *,
         limit: int = 10,
         entity_ids: list[str] | None = None,
+        all_entity_ids: list[str] | None = None,
         source_filter: str | None = None,
         score_threshold: float | None = None,
     ) -> list[SearchResult]:
         """Run hybrid dense+sparse search with RRF fusion.
 
-        ``entity_ids`` matches against ``drug_ids``/``target_ids``/
-        ``disease_ids`` (any field, ``MatchAny``) -- this is the graph-node
-        -> text lookup in architecture §6.
+        ``entity_ids`` matches ANY of the ids in ``drug_ids``/``target_ids``/
+        ``disease_ids`` (``MatchAny``) -- this is the graph-node -> text lookup
+        in architecture §6. ``all_entity_ids`` is stricter: EVERY listed id must
+        appear in one of those three fields. ``source_filter`` is always ANDed.
         """
         dense_vec, sparse_vec = self._embeddings.embed_query_hybrid(query)
 
-        conditions: list[models.Condition] = []
-        if entity_ids:
-            for field_name in ("drug_ids", "target_ids", "disease_ids"):
-                conditions.append(
-                    models.FieldCondition(key=field_name, match=models.MatchAny(any=entity_ids))
+        must: list[models.Condition] = []
+        should: list[models.Condition] = []
+        if all_entity_ids:
+            for eid in all_entity_ids:
+                must.append(
+                    models.Filter(
+                        should=[
+                            models.FieldCondition(key=f, match=models.MatchValue(value=eid))
+                            for f in _ENTITY_ID_FIELDS
+                        ]
+                    )
                 )
+        if entity_ids:
+            should = [
+                models.FieldCondition(key=f, match=models.MatchAny(any=entity_ids))
+                for f in _ENTITY_ID_FIELDS
+            ]
         if source_filter:
-            conditions.append(
+            must.append(
                 models.FieldCondition(key="source", match=models.MatchValue(value=source_filter))
             )
-        qdrant_filter = models.Filter(should=conditions) if conditions else None
+        qdrant_filter = (
+            models.Filter(must=must or None, should=should or None) if (must or should) else None
+        )
 
         results = self._client.query_points(
             collection_name=self._collection_name,

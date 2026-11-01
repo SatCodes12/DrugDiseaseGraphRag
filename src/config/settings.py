@@ -57,3 +57,30 @@ class Settings(BaseSettings):
     qdrant_prefetch_limit: int = Field(
         default=25, description="Candidates to prefetch per index before RRF fusion"
     )
+
+    # -- Agent (agent-architecture.md) -------------------------------------
+    openai_api_key: str = ""
+    model_gpt_4_1: str = Field(
+        default="gpt-4.1",
+        description="OpenAI model id used by the retrieval agent (agent-architecture.md §9/§10)",
+    )
+    groq_api_key: str = ""
+    model_gpt_oss: str = Field(
+        default="openai/gpt-oss-120b",
+        description="Groq-hosted model id used by the retrieval agent",
+    )
+    agent_top_k_paths: int = Field(
+        default=8, description="Candidate graph paths kept after ProposePaths ranking"
+    )
+    agent_evidence_per_path: int = Field(
+        default=4, description="Qdrant hits fetched per candidate path in GatherEvidence"
+    )
+    agent_open_search_k: int = Field(
+        default=10, description="Qdrant hits fetched by the OpenSearch fallback node"
+    )
+    agent_synth_retries: int = Field(
+        default=1, description="SelfCheck -> Synthesize correction retries (agent-architecture.md §2)"
+    )
+    agent_top_n_results: int = Field(
+        default=10, description="Rows shown in the final confidence-ranked table"
+    )

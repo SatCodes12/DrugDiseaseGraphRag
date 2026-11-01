@@ -22,15 +22,33 @@ import logging
 import sys
 
 from src.config.settings import Settings
+from src.data.pubmed import PubMedClient
 from src.graph.builder import GraphBuilder
 from src.graph.neo4j_writer import Neo4jWriter
 from src.graph.print_graph import print_graph
 from src.vector.chunker import chunk_evidence
+from src.schemas.evidence import assign_doc_id
 from src.vector.embeddings import EmbeddingManager
+from src.vector.entity_tagger import EntityTagger
 from src.vector.router import vector_eligible_docs
 from src.vector.store import HybridVectorStore
 
 logger = logging.getLogger(__name__)
+
+
+def _print_tag_coverage(chunks: list) -> None:
+    n = len(chunks)
+    with_target = sum(1 for c in chunks if c.payload["target_ids"])
+    with_disease = sum(1 for c in chunks if c.payload["disease_ids"])
+    with_edge = sum(1 for c in chunks if c.payload["edge_ids"])
+    methods: dict[str, int] = {}
+    for c in chunks:
+        for m in set(c.payload["tag_methods"].values()):
+            methods[m] = methods.get(m, 0) + 1
+    print(
+        f"Entity tags over {n} chunks: target={with_target}, disease={with_disease}, "
+        f"edge-cited={with_edge}; chunks touched by method: {methods or 'none'}"
+    )
 
 
 async def _run(drug_name: str) -> None:
@@ -66,11 +84,33 @@ async def _run(drug_name: str) -> None:
     print(f"\n{len(all_docs)} total evidence docs fetched; {len(eligible)} are vector-eligible "
           f"(PubMed abstracts + PharmGKB annotations).")
 
+    # -- Tag prose with the graph entities it concerns (src.vector.entity_tagger) --
+    tagger = EntityTagger(graph)
+
+    # PMIDs cited by graph edges but not already in the literature pull: fetch them
+    # so edge-derived tags reach their abstracts too.
+    have_pmids = {d.citation.pmid for d in eligible if d.citation.pmid}
+    missing = sorted(tagger.cited_pmids() - have_pmids)
+    if missing:
+        extra = await PubMedClient(settings).fetch_by_pmids(
+            missing, norm.preferred_name or drug_name, norm.chembl_id
+        )
+        for doc in extra:
+            assign_doc_id(doc)
+        eligible.extend(extra)
+        print(f"Fetched {len(extra)} abstracts for {len(missing)} PMIDs cited by graph edges.")
+
     if not eligible:
         print("No vector-eligible documents; skipping Qdrant write.")
         return
 
-    chunks = chunk_evidence(eligible, chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap)
+    chunks = chunk_evidence(
+        eligible,
+        chunk_size=settings.chunk_size,
+        chunk_overlap=settings.chunk_overlap,
+        tagger=tagger,
+    )
+    _print_tag_coverage(chunks)
     print(f"Chunked into {len(chunks)} pieces. Loading MedCPT + SPLADE encoders "
           f"(first run downloads model weights, this can take a while)...")
 

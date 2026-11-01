@@ -1,0 +1,214 @@
+"""Accuracy metrics for drug-disease prediction evaluation (agent-architecture.md §7).
+
+Core matching + P@K/R@K/ROC-AUC ported from
+``DrugDiseasePrevImpl/src/evaluation/accuracy.py`` essentially unchanged --
+it only ever reads a ``DrugDiseasePrediction`` and a ground-truth set, and
+that contract hasn't changed. Two additions:
+
+1. A MeSH-ID match tier ahead of the fuzzy-name fallback (see
+   ``src/evaluation/ctd.py`` module docstring for why it will rarely fire
+   today).
+2. ``groundedness`` / ``citation_validity``, computed from the retrieval
+   pipeline's ``SelfCheckReport`` rather than re-derived here, since only the
+   pipeline knows which edges/PMIDs it actually verified.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from dataclasses import dataclass, field
+from functools import lru_cache
+
+from rapidfuzz import fuzz
+
+from src.schemas.prediction import DrugDiseasePrediction
+
+logger = logging.getLogger(__name__)
+
+_FUZZY_THRESHOLD: int = 80
+
+_PAREN_RE = re.compile(r"\s*\(.*?\)\s*")
+_DASH_QUALIFIER_RE = re.compile(r"\s+[-–—]{1,2}\s+.*$")
+_SLASH_RE = re.compile(r"\s*/\s*")
+
+
+@lru_cache(maxsize=4096)
+def _deep_normalize_disease(name: str) -> str:
+    """Aggressive normalisation for CTD <-> LLM disease-name matching.
+
+    1. Strip parenthetical annotations.
+    2. De-invert MeSH comma syntax ("Leukemia, Myeloid" -> "myeloid leukemia").
+    3. Strip trailing dash qualifiers.
+    4. Keep only the first slash-alternative.
+    5. Lowercase, collapse whitespace.
+    """
+    s = _PAREN_RE.sub(" ", name)
+
+    if "," in s:
+        parts = [p.strip() for p in s.split(",") if p.strip()]
+        if len(parts) >= 2:
+            s = " ".join(parts[1:]) + " " + parts[0]
+
+    s = _DASH_QUALIFIER_RE.sub("", s)
+
+    if "/" in s:
+        s = _SLASH_RE.split(s)[0]
+
+    return " ".join(s.lower().split())
+
+
+def _matches_ground_truth(predicted_name: str, gt_deep_norms: set[str]) -> bool:
+    norm_pred = _deep_normalize_disease(predicted_name)
+    if norm_pred in gt_deep_norms:
+        return True
+    return any(fuzz.token_sort_ratio(norm_pred, gt) >= _FUZZY_THRESHOLD for gt in gt_deep_norms)
+
+
+def match_ctd(
+    disease_name: str,
+    disease_id: str | None,
+    ctd_mesh_ids: set[str],
+    ctd_names_deep: set[str],
+) -> tuple[bool, str]:
+    """Two-tier CTD match (agent-architecture.md §7): MeSH ID first, then fuzzy name.
+
+    Returns ``(matched, tier)`` where ``tier`` is ``"id"``, ``"name"``, or
+    ``"none"``.
+    """
+    if disease_id and ctd_mesh_ids:
+        # Accept either an exact "MESH:Dxxxxx" id, or a bare id CTD-style
+        # (some graph sources may store the MeSH id without the prefix).
+        candidates = {disease_id, disease_id.removeprefix("MESH:"), f"MESH:{disease_id}"}
+        if candidates & ctd_mesh_ids:
+            return True, "id"
+
+    if _matches_ground_truth(disease_name, ctd_names_deep):
+        return True, "name"
+
+    return False, "none"
+
+
+# ------------------------------------------------------------------
+# Per-drug metric container
+# ------------------------------------------------------------------
+
+@dataclass
+class DrugMetrics:
+    drug_name: str
+    n_ground_truth: int = 0
+    n_predicted: int = 0
+
+    precision_at_1: float = 0.0
+    precision_at_10: float = 0.0
+    recall_at_1: float = 0.0
+    recall_at_10: float = 0.0
+    roc_auc: float | None = None
+
+    true_positives_at_10: list[str] = field(default_factory=list)
+    id_match_count: int = 0
+    name_match_count: int = 0
+
+    # Filled in from the pipeline's SelfCheckReport, not derived here.
+    groundedness: float | None = None
+    citation_validity: float | None = None
+
+
+def _precision_at_k(predicted: list[str], gt_deep: set[str], k: int) -> float:
+    if k <= 0 or not predicted:
+        return 0.0
+    top_k = predicted[:k]
+    hits = sum(1 for d in top_k if _matches_ground_truth(d, gt_deep))
+    return hits / len(top_k)
+
+
+def _recall_at_k(predicted: list[str], gt_deep: set[str], k: int) -> float:
+    if k <= 0 or not gt_deep:
+        return 0.0
+    top_k_deep = {_deep_normalize_disease(d) for d in predicted[:k]}
+
+    def _gt_found(gt_norm: str) -> bool:
+        if gt_norm in top_k_deep:
+            return True
+        return any(fuzz.token_sort_ratio(gt_norm, p) >= _FUZZY_THRESHOLD for p in top_k_deep)
+
+    hits = sum(1 for gt in gt_deep if _gt_found(gt))
+    return hits / len(gt_deep)
+
+
+def _roc_auc_manual(scored: list[tuple[str, float]], gt_deep: set[str]) -> float | None:
+    if not scored or not gt_deep:
+        return None
+
+    sorted_pairs = sorted(scored, key=lambda x: -x[1])
+    labels = [1 if _matches_ground_truth(d, gt_deep) else 0 for d, _ in sorted_pairs]
+
+    n_pos = sum(labels)
+    n_neg = len(labels) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return None
+
+    tp = fp = 0
+    auc = 0.0
+    tp_prev = fp_prev = 0
+    prev_score = -math.inf
+
+    for i, label in enumerate(labels):
+        score = sorted_pairs[i][1]
+        if score != prev_score:
+            auc += (fp - fp_prev) * (tp + tp_prev) / 2
+            tp_prev, fp_prev, prev_score = tp, fp, score
+        if label == 1:
+            tp += 1
+        else:
+            fp += 1
+    auc += (fp - fp_prev) * (tp + tp_prev) / 2
+
+    return auc / (n_pos * n_neg)
+
+
+def evaluate_prediction(
+    prediction: DrugDiseasePrediction,
+    ground_truth_names: set[str],
+    ground_truth_mesh_ids: set[str],
+) -> DrugMetrics:
+    """Score a prediction against CTD ground truth (names + MeSH IDs)."""
+    # Predicted answers always rank above non-predicted ones; confidence orders within each group.
+    associations = sorted(prediction.associations, key=lambda a: (a.predicted, a.confidence), reverse=True)
+    predicted_names = [a.disease_name for a in associations if a.predicted]
+    scored_pairs = [(a.disease_name, a.confidence + (1.0 if a.predicted else 0.0)) for a in associations]
+
+    gt_deep = {_deep_normalize_disease(d) for d in ground_truth_names}
+
+    id_matches = 0
+    name_matches = 0
+    for a in associations:
+        matched, tier = match_ctd(a.disease_name, a.disease_id, ground_truth_mesh_ids, gt_deep)
+        if matched and tier == "id":
+            id_matches += 1
+        elif matched and tier == "name":
+            name_matches += 1
+
+    p1 = _precision_at_k(predicted_names, gt_deep, 1)
+    p10 = _precision_at_k(predicted_names, gt_deep, 10)
+    r1 = _recall_at_k(predicted_names, gt_deep, 1)
+    r10 = _recall_at_k(predicted_names, gt_deep, 10)
+    auc = _roc_auc_manual(scored_pairs, gt_deep)
+
+    top_10 = predicted_names[:10]
+    tp_names = [d for d in top_10 if _matches_ground_truth(d, gt_deep)]
+
+    return DrugMetrics(
+        drug_name=prediction.drug_name,
+        n_ground_truth=len(gt_deep),
+        n_predicted=len(predicted_names),
+        precision_at_1=p1,
+        precision_at_10=p10,
+        recall_at_1=r1,
+        recall_at_10=r10,
+        roc_auc=auc,
+        true_positives_at_10=tp_names,
+        id_match_count=id_matches,
+        name_match_count=name_matches,
+    )
