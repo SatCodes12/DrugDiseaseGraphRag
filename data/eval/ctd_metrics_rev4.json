@@ -1,0 +1,43 @@
+{
+  "description": "CTD therapeutic-evidence evaluation of the Revision 4 funnel engine (listwise judge, gpt-4.1, known cap 10), runs of 2026-12-01 after the OpenTargets indication-cap fix. Source: output_rev4_aspirin.txt, output_rev4_metformin.txt. ROC-AUC is computed over the 10 answers only and is not meaningful.",
+  "config": {
+    "command": "uv run python -m src.agents.funnel_cli <drug> --judge listwise --known-cap 10 --ctd",
+    "judge_model": "openai:gpt-4.1-2025-04-14",
+    "short_list": 30,
+    "rank_fusion_k": 10,
+    "mmr_lambda": 1.0
+  },
+  "drugs": {
+    "aspirin": {
+      "chembl_id": "CHEMBL25",
+      "ctd_therapeutic_associations": 147,
+      "precision_at_1": 1.0,
+      "precision_at_10": 0.9,
+      "recall_at_1": 0.007,
+      "recall_at_10": 0.061,
+      "roc_auc_over_answers": 0.5,
+      "matches_by_mesh_id": 9,
+      "matches_by_fuzzy_name": 0,
+      "hits_at_10": ["stroke disorder", "myocardial infarction", "cardiovascular disorder", "coronary artery disorder", "acute coronary syndrome", "transient ischemic attack", "Colorectal Neoplasms", "thrombotic disease", "atrial fibrillation"],
+      "misses_at_10": ["preeclampsia"],
+      "answers_with_valid_citation": "10/10",
+      "judge_verdicts": {"supported": 27, "weak": 3}
+    },
+    "metformin": {
+      "chembl_id": "CHEMBL1431",
+      "ctd_therapeutic_associations": 66,
+      "precision_at_1": 1.0,
+      "precision_at_10": 0.8,
+      "recall_at_1": 0.015,
+      "recall_at_10": 0.121,
+      "roc_auc_over_answers": 0.75,
+      "matches_by_mesh_id": 8,
+      "matches_by_fuzzy_name": 0,
+      "hits_at_10": ["type 2 diabetes mellitus", "polycystic ovary syndrome", "Obesity", "gestational diabetes", "Insulin Resistance", "Neoplasms", "metabolic syndrome", "Hyperglycemia"],
+      "misses_at_10": ["inflammation", "prediabetes syndrome"],
+      "answers_with_valid_citation": "10/10",
+      "judge_verdicts": {"supported": 26, "weak": 4}
+    }
+  },
+  "mean_over_drugs": {"precision_at_1": 1.0, "precision_at_10": 0.85, "recall_at_10": 0.091}
+}

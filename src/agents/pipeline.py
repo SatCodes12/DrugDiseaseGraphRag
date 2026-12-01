@@ -42,7 +42,12 @@ from src.retrieval.graph_tools import DrugOverview, KnownIndication, Neo4jGraphR
 from src.retrieval.pmid_tools import validate_pmids
 from src.retrieval.vector_tools import get_path_evidence, search_literature
 from src.schemas.evidence import EvidenceSource
-from src.schemas.prediction import DrugDiseasePrediction
+from src.schemas.prediction import (
+    DrugDiseasePrediction,
+    ScoredAssociation,
+    merge_duplicate_associations,
+    rank_key,
+)
 from src.vector.store import HybridVectorStore
 
 logger = logging.getLogger(__name__)
@@ -61,6 +66,7 @@ class RetrievalState:
     known_indications: list[KnownIndication] = field(default_factory=list)
     candidate_paths: list[RankedPath] = field(default_factory=list)
     open_search_hits: list = field(default_factory=list)
+    masked: bool = False  # known indications withheld (sbd/feature-indication-masking)
     stage_log: list[str] = field(default_factory=list)
 
     def log(self, msg: str) -> None:
@@ -83,6 +89,8 @@ class PipelineResult:
     state: RetrievalState
     self_check: SelfCheckReport
     elapsed_seconds: float
+    # Full ranked list before the top-N cut, for wide metrics (Recall@50, AUPRC).
+    pool: list[ScoredAssociation] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------
@@ -126,13 +134,17 @@ RULES
   over literature-only chains, but literature-only chains are allowed and \
   should be reported with a lower confidence and no graph_edge_id.
 - Include every disease with non-trivial evidence, even low-confidence ones.
-- Prioritise diseases that have a Target-Disease edge from source=disgenet in \
-  the candidate graph paths; list those first and prefer them over diseases \
-  supported only by literature.
-- confidence: 0.0-1.0, reflecting strength of evidence (the pipeline replaces \
-  it with the DisGeNET score for diseases that have a DisGeNET edge). \
-  predicted: true only if you believe the association is therapeutically \
-  relevant.
+- A Target-Disease edge (for example from DisGeNET) only shows that a gene is \
+  linked to a disease; it does NOT show that the drug treats it. Do not rank a \
+  disease highly on that basis alone. Weigh whether the drug's action on the \
+  target (inhibition or activation) plausibly counteracts the disease mechanism, \
+  and prefer diseases with literature support or a known indication.
+- disease_name must be the plain disease name only. Never append annotations \
+  such as "(known indication)"; the pipeline tracks that separately. Report \
+  each disease once, using one name for it.
+- confidence: 0.0-1.0, reflecting strength of evidence that the drug is \
+  therapeutically relevant. predicted: true only if you believe the \
+  association is therapeutically relevant.
 - reasoning: a concise 2-4 sentence summary of your overall analysis.
 - Do not use emojis anywhere in the output.
 """
@@ -140,7 +152,7 @@ RULES
 
 _ASSESS_PROMPT = """You are a biomedical evidence-assessment agent. You are given a drug and a list of candidate disease answers. For EACH answer you are also given the graph paths Drug -INHIBITS-> Target -ASSOCIATED_WITH-> Disease that were searched for that disease (possibly none).
 
-For every answer return a final confidence (0.0-1.0) and a justification of 1-3 sentences. Confidence is the likelihood that the drug is therapeutically relevant for the disease, NOT how strongly a gene is linked to the disease: a gene-disease association alone (for example from DisGeNET) shows the disease is connected to a target, not that the drug treats it, so it must not raise confidence on its own. Where the answer header shows a DisGeNET score, the pipeline fixes the final confidence to that score and ignores yours: still return a confidence, but write the justification to explain the DisGeNET score rather than propose a different one. Each answer is labelled predicted=true/false (the earlier therapeutic judgement) and KNOWN INDICATION yes/no. Rules: (1) predicted=false means confidence must stay low (at most 0.3), whatever the paths show; (2) a KNOWN INDICATION is established therapeutic use, so do not lower its confidence just because no inhibition path was found -- say in the justification that it is a known indication and that no inhibition path was found; (3) for other answers, multiple targets, multiple independent sources, high scores and supporting literature raise confidence, and no inhibition path with no literature means low confidence. Name the target(s) and edge sources/scores you relied on. Do not invent paths, targets or scores. Each path is followed by literature excerpts retrieved for it: use them to support or weaken the justification, quoting the key finding and citing the PMID, and list every PMID you relied on in cited_pmids. Cite only PMIDs shown in the input; if there is no literature for an answer, say so. Return exactly one assessment per answer, using the disease name exactly as given. Do not use emojis.
+For every answer return a final confidence (0.0-1.0) and a justification of 1-3 sentences. Confidence is the likelihood that the drug is therapeutically relevant for the disease, NOT how strongly a gene is linked to the disease: a gene-disease association alone (for example from DisGeNET) shows the disease is connected to a target, not that the drug treats it, so it must not raise confidence on its own. The answer header may show a DisGeNET gene-disease score; treat it as one weak input, not as the confidence. Each answer is labelled predicted=true/false (the earlier therapeutic judgement) and KNOWN INDICATION yes/no. Rules: (1) predicted=false means confidence must stay low (at most 0.3), whatever the paths show; (2) a KNOWN INDICATION is established therapeutic use, so do not lower its confidence just because no inhibition path was found -- say in the justification that it is a known indication and that no inhibition path was found; (3) for other answers, multiple targets, multiple independent sources, high scores and supporting literature raise confidence, and no inhibition path with no literature means low confidence. Name the target(s) and edge sources/scores you relied on. Do not invent paths, targets or scores. Each path is followed by literature excerpts retrieved for it: use them to support or weaken the justification, quoting the key finding and citing the PMID, and list every PMID you relied on in cited_pmids. Cite only PMIDs shown in the input; if there is no literature for an answer, say so. Return exactly one assessment per answer, using the disease name exactly as given. Do not use emojis.
 """
 
 
@@ -181,7 +193,8 @@ def _disgenet_score(paths: list[RankedPath]) -> float | None:
 def _format_inhibition_paths(assoc, paths: list[RankedPath], is_known_indication: bool = False) -> str:
     score = f"{assoc.disgenet_score:.3f}" if assoc.disgenet_score is not None else "none"
     header = (
-        f"ANSWER: {assoc.disease_name} (initial confidence {assoc.confidence:.2f}, DisGeNET score {score}, "
+        f"ANSWER: {assoc.disease_name} (initial confidence {assoc.confidence:.2f}, "
+        f"DisGeNET gene-disease score {score}, "
         f"predicted={str(assoc.predicted).lower()}, "
         f"KNOWN INDICATION {'yes' if is_known_indication else 'no'})"
     )
@@ -224,6 +237,7 @@ async def _assess_answers(
     *,
     evidence_per_path: int = 3,
     max_paths_per_answer: int = 3,
+    exclude_evidence_types: list[str] | None = None,
 ) -> None:
     """Search Drug-INHIBITS->Target-ASSOCIATED_WITH->Disease for each answer, feed the
     paths to the model, and set each association's confidence + justification."""
@@ -246,8 +260,10 @@ async def _assess_answers(
             ]
     for i, a in enumerate(prediction.associations):
         a.inhibition_paths_found = len(assoc_paths.get(i, []))
+        if not a.disease_id and assoc_paths.get(i):
+            a.disease_id = assoc_paths[i][0].disease_id  # model left it empty; use the graph's id
         # Score from every path found, before truncating to the few shown to the model.
-        a.disgenet_score = _disgenet_score(assoc_paths.get(i, []))
+        a.disgenet_score = _disgenet_score(assoc_paths.get(i, []))  # informational only
         a.gene_pathway_found = "yes" if a.disgenet_score is not None else "no"
         assoc_paths[i] = assoc_paths.get(i, [])[:max_paths_per_answer]
         a.pathway_trace = _pathway_trace(prediction.drug_name, assoc_paths[i])
@@ -255,7 +271,10 @@ async def _assess_answers(
     # Literature from Qdrant for each kept inhibition path
     for paths in assoc_paths.values():
         for p in paths:
-            p.evidence = await asyncio.to_thread(get_path_evidence, vector_store, p, k=evidence_per_path)
+            p.evidence = await asyncio.to_thread(
+                get_path_evidence, vector_store, p, k=evidence_per_path,
+                exclude_evidence_types=exclude_evidence_types,
+            )
     state.log(
         "AssessAnswers: inhibition paths found for "
         f"{sum(1 for a in prediction.associations if a.inhibition_paths_found)}/"
@@ -280,10 +299,7 @@ async def _assess_answers(
     for a in prediction.associations:
         x = by_name.get(_norm_name(a.disease_name))
         if x:
-            if a.disgenet_score is not None:
-                a.confidence = a.disgenet_score
-            else:
-                a.confidence = x.confidence if a.predicted else min(x.confidence, _NOT_PREDICTED_MAX_CONFIDENCE)
+            a.confidence = x.confidence if a.predicted else min(x.confidence, _NOT_PREDICTED_MAX_CONFIDENCE)
             a.justification = x.justification
             shown = {
                 str(c.payload.get("pmid"))
@@ -291,8 +307,7 @@ async def _assess_answers(
                 if c.payload.get("pmid")
             }
             a.literature_pmids = [m for m in x.cited_pmids if m in shown]
-    # DisGeNET-backed diseases first, then by confidence.
-    prediction.associations.sort(key=lambda a: (a.gene_pathway_found == "yes", a.confidence), reverse=True)
+    prediction.associations.sort(key=rank_key, reverse=True)
     state.log(f"AssessAnswers: {len(by_name)} assessments applied")
 
 
@@ -320,6 +335,8 @@ def _format_path(path: RankedPath) -> str:
         f"{path.disease_label} ({path.disease_id})  [path_score={path.path_score:.3f}, "
         f"disease_degree={path.disease_degree}]"
     ]
+    if len(path.supporting_targets) > 1:
+        lines.append(f"    All drug targets linked to this disease: {', '.join(path.supporting_targets)}")
     if path.pathway_label:
         lines.append(f"    Pathway context: {path.pathway_label}")
     for e in path.dt_edges:
@@ -359,6 +376,11 @@ def _build_context_block(state: RetrievalState) -> str:
     if state.known_indications:
         parts.append(f"\nKNOWN INDICATIONS ({len(state.known_indications)}) -- direct graph labels, not mechanisms:")
         parts.extend(_format_known_indication(i) for i in state.known_indications)
+    elif state.masked:
+        parts.append(
+            "\nKNOWN INDICATIONS: withheld for this run (evaluation mode); "
+            "do not infer anything from their absence."
+        )
     else:
         parts.append("\nKNOWN INDICATIONS: none in the graph for this drug.")
 
@@ -393,6 +415,14 @@ async def run_retrieval_pipeline(
         drug_query=drug_name,
         norm=NormalizedDrug(query=drug_name),
         drug_id="",
+        masked=settings.mask_known_indications,
+    )
+    # Masked mode also drops clinical_trial chunks: the OpenTargets indication rows are indexed in Qdrant too.
+    exclude = ["clinical_trial"] if settings.mask_known_indications else None
+    state.log(
+        "Mode: MASKED (known indications withheld from graph and vector retrieval)"
+        if state.masked
+        else "Mode: OPEN (known indications visible)"
     )
 
     # -- Overview: resolve the drug name against what ingestion already
@@ -442,9 +472,8 @@ async def run_retrieval_pipeline(
         candidate_paths = await asyncio.to_thread(
             graph_reader.find_candidate_paths,
             state.drug_id,
-            limit=settings.agent_top_k_paths * 3,
+            limit=settings.agent_top_k_paths,
         )
-        candidate_paths = candidate_paths[: settings.agent_top_k_paths]
     state.candidate_paths = candidate_paths
     state.log(f"ProposePaths: {len(candidate_paths)} candidate paths kept")
 
@@ -452,7 +481,8 @@ async def run_retrieval_pipeline(
     thin_paths = 0
     for path in candidate_paths:
         hits = await asyncio.to_thread(
-            get_path_evidence, vector_store, path, k=settings.agent_evidence_per_path
+            get_path_evidence, vector_store, path, k=settings.agent_evidence_per_path,
+            exclude_evidence_types=exclude,
         )
         path.evidence = hits
         if not hits:
@@ -468,7 +498,8 @@ async def run_retrieval_pipeline(
     if needs_open_search:
         query = f"{norm.preferred_name or drug_name} mechanism of action therapeutic disease"
         hits = await asyncio.to_thread(
-            search_literature, vector_store, query, k=settings.agent_open_search_k
+            search_literature, vector_store, query, k=settings.agent_open_search_k,
+            exclude_evidence_types=exclude,
         )
         state.open_search_hits = hits
         state.log(f"OpenSearch: fallback query returned {len(hits)} hits")
@@ -507,14 +538,30 @@ async def run_retrieval_pipeline(
         prediction = result.output
 
     prediction = _scrub_prediction(prediction, self_check)
+
+    # Merge same-name duplicates (and strip "(known indication)" suffixes) before the
+    # assess call so it never judges the same disease twice.
+    n_before = len(prediction.associations)
+    prediction.associations = merge_duplicate_associations(prediction.associations)
+    if len(prediction.associations) != n_before:
+        state.log(f"Dedupe: merged {n_before - len(prediction.associations)} duplicate-name associations")
+
     await _assess_answers(
         prediction, state, graph_reader, vector_store, model_id,
         evidence_per_path=settings.agent_evidence_per_path,
+        exclude_evidence_types=exclude,
     )
+
+    # Final answer is capped; the full ranked list is kept for wide metrics.
+    pool = list(prediction.associations)
+    prediction.associations = pool[: settings.agent_final_n]
+    state.log(f"Select: kept top {len(prediction.associations)} of {len(pool)} assessed associations")
 
     elapsed = time.monotonic() - start
     state.log(f"Done in {elapsed:.1f}s")
-    return PipelineResult(prediction=prediction, state=state, self_check=self_check, elapsed_seconds=elapsed)
+    return PipelineResult(
+        prediction=prediction, state=state, self_check=self_check, elapsed_seconds=elapsed, pool=pool
+    )
 
 
 async def _run_self_check(

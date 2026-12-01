@@ -4,6 +4,9 @@ Thin wrappers over ``HybridVectorStore.hybrid_search`` -- no new retrieval
 logic, just the two call shapes the pipeline needs: evidence scoped to a
 specific candidate path's entity IDs, and an open, unscoped literature
 search for the fallback node.
+
+Both accept ``exclude_evidence_types`` so known-indication masking can drop
+``clinical_trial`` chunks (sbd/feature-indication-masking).
 """
 
 from __future__ import annotations
@@ -12,7 +15,13 @@ from src.retrieval.graph_tools import RankedPath
 from src.vector.store import HybridVectorStore, SearchResult
 
 
-def get_path_evidence(store: HybridVectorStore, path: RankedPath, *, k: int = 4) -> list[SearchResult]:
+def get_path_evidence(
+    store: HybridVectorStore,
+    path: RankedPath,
+    *,
+    k: int = 4,
+    exclude_evidence_types: list[str] | None = None,
+) -> list[SearchResult]:
     """Evidence scoped to one candidate path, best-matching chunks first.
 
     This is the practical stand-in for the architecture doc's edge-id-scoped
@@ -38,7 +47,9 @@ def get_path_evidence(store: HybridVectorStore, path: RankedPath, *, k: int = 4)
     results: list[SearchResult] = []
     seen: set[str] = set()
     for tier_no, kwargs in enumerate(tiers, start=1):
-        for hit in store.hybrid_search(query, limit=k, **kwargs):
+        for hit in store.hybrid_search(
+            query, limit=k, exclude_evidence_types=exclude_evidence_types, **kwargs
+        ):
             if hit.chunk_id in seen:
                 continue
             seen.add(hit.chunk_id)
@@ -56,7 +67,14 @@ def _tier_label(n_tiers: int, tier_no: int) -> int:
 
 
 def search_literature(
-    store: HybridVectorStore, query: str, *, entity_ids: list[str] | None = None, k: int = 10
+    store: HybridVectorStore,
+    query: str,
+    *,
+    entity_ids: list[str] | None = None,
+    k: int = 10,
+    exclude_evidence_types: list[str] | None = None,
 ) -> list[SearchResult]:
     """Open hybrid search, optionally restricted to given entities (OpenSearch node)."""
-    return store.hybrid_search(query, limit=k, entity_ids=entity_ids)
+    return store.hybrid_search(
+        query, limit=k, entity_ids=entity_ids, exclude_evidence_types=exclude_evidence_types
+    )

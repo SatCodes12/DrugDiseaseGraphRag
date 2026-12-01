@@ -25,7 +25,7 @@ from src.schemas.evidence import Citation, EvidenceDocument, EvidenceSource, Evi
 
 logger = logging.getLogger(__name__)
 
-_BASE = "https://api.pharmgkb.org/v1/data"
+_BASE = "https://api.clinpgx.org/v1/data"
 
 
 class PharmGKBClient:
@@ -56,7 +56,7 @@ class PharmGKBClient:
                 logger.info("PharmGKB: drug not found: %s", drug_name)
                 return docs
 
-            url = f"{_BASE}/clinicalAnnotation?relatedChemicals.accessionId={drug_id}"
+            url = f"{_BASE}/summaryAnnotation?relatedChemicals.accessionId={drug_id}"
             try:
                 result = await self._get_json(client, url)
             except httpx.HTTPStatusError:
@@ -65,17 +65,17 @@ class PharmGKBClient:
         items = result if isinstance(result, list) else result.get("data", [])
 
         for ann in items[:30]:
-            ann_id = ann.get("id", "")
-            level = ann.get("evidenceLevel", "")
-            genes = ann.get("relatedGenes", [])
-            phenotypes = ann.get("relatedDiseases", [])
+            ann_id = ann.get("accessionId") or ann.get("id", "")
+            level = (ann.get("levelOfEvidence") or {}).get("term", "")
+            genes = (ann.get("location") or {}).get("genes") or []
+            phenotypes = ann.get("relatedDiseases") or []
             gene_symbols = [g.get("symbol", "") for g in genes if g.get("symbol")]
             disease_names = [p.get("name", "") for p in phenotypes if p.get("name")]
 
             if not gene_symbols or not disease_names:
                 continue
 
-            summary = ann.get("summary", "") or ann.get("text", "") or (
+            summary = ann.get("name", "") or ann.get("summary", "") or ann.get("text", "") or (
                 f"Clinical annotation for {drug_name} involving {gene_symbols[0]}"
             )
             text = f"PharmGKB clinical annotation (level {level}): {summary}"
@@ -90,6 +90,7 @@ class PharmGKBClient:
                     drug_chembl_id=chembl_id,
                     target_symbol=gene_symbols[0],
                     disease_name=disease_names[0],
+                    score=ann.get("score"),
                     metadata={
                         "pharmgkb_id": ann_id,
                         "evidence_level": level,
@@ -103,7 +104,8 @@ class PharmGKBClient:
         return docs
 
     async def _resolve_drug(self, client: httpx.AsyncClient, drug_name: str) -> str | None:
-        url = f"{_BASE}/chemical?name={drug_name}"
+        # ClinPGx's name match is case-sensitive ("aspirin" hits, "ASPIRIN" 404s).
+        url = f"{_BASE}/chemical?name={drug_name.lower()}"
         try:
             result = await self._get_json(client, url)
         except httpx.HTTPStatusError:

@@ -101,8 +101,8 @@ CLIs also call `load_dotenv()`. Unknown variables are ignored.
 | `DISGENET_API_KEY` | DisGeNET API key. Optional in practice: if missing, gene-disease edges are skipped. | `<key>` |
 
 `src.graph.main` (print only) needs no Neo4j or Qdrant credentials. Neo4j is
-needed by `push_to_neo4j` and `push_hybrid`; Qdrant by `push_hybrid` and the
-agent.
+needed by `push_to_neo4j` and `push_hybrid`; Qdrant by `push_to_qdrant`,
+`push_hybrid` and the agent.
 
 ### Required for the retrieval agent
 
@@ -182,6 +182,16 @@ uv run python -m src.graph.push_to_neo4j "aspirin"
 Runs API calls -> normalization -> graph construction -> write to Neo4j.
 It ensures per-type uniqueness constraints exist (`Drug`, `Target`, `Pathway`,
 `Disease`) and `MERGE`s every entity and edge, so reruns are idempotent.
+
+### 2b. Vector store only (Qdrant)
+
+```bash
+uv run python -m src.graph.push_to_qdrant "aspirin"
+```
+
+Runs API calls -> graph construction (in memory, only to tag chunks with entity
+ids) -> chunk and embed every evidence record -> upsert into Qdrant. No Neo4j
+connection needed.
 
 ### 3. Full hybrid pipeline (Neo4j + Qdrant)
 
@@ -275,7 +285,7 @@ src/
   data/        One async client per source API, plus the drug-name normalizer
   schemas/     Evidence, graph and prediction models
   graph/       Graph builder, Neo4j writer, and the ingestion entry points
-               (main, push_to_neo4j, push_hybrid)
+               (main, push_to_neo4j, push_to_qdrant, push_hybrid)
   vector/      Router, chunker, entity tagger, embeddings, Qdrant store
   retrieval/   Graph (Cypher), vector and PMID tools used by the agent
   agents/      Staged retrieval pipeline and CLI

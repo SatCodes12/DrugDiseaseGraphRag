@@ -7,8 +7,8 @@ Usage
 One ingestion pass (architecture §2, §3): ``GraphBuilder.build()`` fans out
 to the biomedical APIs once, producing both the structured graph (ChEMBL,
 DGIdb, Reactome, OpenTargets, PharmGKB, DisGeNET) and the PubMed literature
-pull. Structured facts are written to Neo4j; prose (PubMed abstracts,
-PharmGKB clinical-annotation summaries -- see ``src.vector.router``) is
+pull. Structured facts are written to Neo4j; every evidence record -- the
+associations from all sources as well as PubMed abstracts -- is
 chunked, embedded (MedCPT dense + SPLADE sparse) and upserted into the
 Qdrant Cloud collection. Both stores share the same canonical entity IDs
 (``DRUG:...``, ``TARGET:...``, ``DISEASE:...``), which is what makes this a
@@ -22,33 +22,17 @@ import logging
 import sys
 
 from src.config.settings import Settings
-from src.data.pubmed import PubMedClient
 from src.graph.builder import GraphBuilder
+from src.graph.concepts import ConceptLinker, render_audit
+from src.graph.literature_relations import build_literature_relations
 from src.graph.neo4j_writer import Neo4jWriter
+from src.schemas.graph import EntityType
 from src.graph.print_graph import print_graph
-from src.vector.chunker import chunk_evidence
-from src.schemas.evidence import assign_doc_id
-from src.vector.embeddings import EmbeddingManager
-from src.vector.entity_tagger import EntityTagger
-from src.vector.router import vector_eligible_docs
-from src.vector.store import HybridVectorStore
+from src.graph.push_to_qdrant import index_chunks_to_qdrant, prepare_chunks
+from src.graph.text_extractor import LiteratureExtractor, merge_into_graph
+from src.vector.chunker import apply_extracted_tags
 
 logger = logging.getLogger(__name__)
-
-
-def _print_tag_coverage(chunks: list) -> None:
-    n = len(chunks)
-    with_target = sum(1 for c in chunks if c.payload["target_ids"])
-    with_disease = sum(1 for c in chunks if c.payload["disease_ids"])
-    with_edge = sum(1 for c in chunks if c.payload["edge_ids"])
-    methods: dict[str, int] = {}
-    for c in chunks:
-        for m in set(c.payload["tag_methods"].values()):
-            methods[m] = methods.get(m, 0) + 1
-    print(
-        f"Entity tags over {n} chunks: target={with_target}, disease={with_disease}, "
-        f"edge-cited={with_edge}; chunks touched by method: {methods or 'none'}"
-    )
 
 
 async def _run(drug_name: str) -> None:
@@ -65,7 +49,30 @@ async def _run(drug_name: str) -> None:
     drug_id = GraphBuilder._drug_id(norm)
     print_graph(graph, drug_id)
 
-    # -- Neo4j: structured facts -----------------------------------------
+    # -- Literature relation layer (sbd/feature-literature-relation-layer): PubTator3 treat/cause counts ----
+    # Before chunking, so the evidence PMIDs on these edges are fetched, tagged and indexed by prepare_chunks.
+    if settings.pubtator_enabled:
+        try:
+            litrel = await build_literature_relations(settings, graph, norm, drug_id)
+            print("\n" + litrel.render())
+        except Exception:
+            logger.exception("Literature relation layer failed; continuing without PubTator relations")
+
+    # -- Chunks first: literature extraction reads them, and its edges must reach both stores --
+    chunks = await prepare_chunks(settings, graph, norm, all_docs, drug_name)
+
+    # -- Literature graph extraction (sbd/feature-literature-graph-extraction), optional ------
+    extraction = None
+    if settings.extract_literature_graph and chunks:
+        try:
+            extraction = await LiteratureExtractor(settings).run(chunks, graph, norm)
+            merge_into_graph(graph, extraction)
+            print("\n" + extraction.audit.render())
+        except Exception:
+            logger.exception("Literature graph extraction failed; continuing without literature edges")
+            extraction = None
+
+    # -- Neo4j: structured facts (+ extracted edges) ----------------------
     if not graph.entities:
         print("\nNo entities were built; skipping Neo4j write.")
     else:
@@ -74,57 +81,34 @@ async def _run(drug_name: str) -> None:
             writer.verify_connectivity()
             writer.ensure_constraints()
             writer.write_graph(graph)
+            if extraction is not None:
+                writer.write_unresolved(extraction.unresolved)
         print(
             f"Wrote {len(graph.entities)} entities and {len(graph.edges)} edges to "
             f"Neo4j database '{settings.neo4j_database}'."
         )
 
-    # -- Qdrant: prose evidence -------------------------------------------
-    eligible = vector_eligible_docs(all_docs)
-    print(f"\n{len(all_docs)} total evidence docs fetched; {len(eligible)} are vector-eligible "
-          f"(PubMed abstracts + PharmGKB annotations).")
+        # -- Concept links between diseases (sbd/feature-concept-clustering), optional ----
+        if settings.link_concepts:
+            try:
+                linker = ConceptLinker(settings)
+                try:
+                    disease_ids = [e.id for e in graph.entities_by_type(EntityType.DISEASE)]
+                    print("\n" + render_audit(linker.run(disease_ids, write=True)))
+                finally:
+                    linker.close()
+            except Exception:
+                logger.exception("Concept linking failed; continuing without disease links")
 
-    # -- Tag prose with the graph entities it concerns (src.vector.entity_tagger) --
-    tagger = EntityTagger(graph)
-
-    # PMIDs cited by graph edges but not already in the literature pull: fetch them
-    # so edge-derived tags reach their abstracts too.
-    have_pmids = {d.citation.pmid for d in eligible if d.citation.pmid}
-    missing = sorted(tagger.cited_pmids() - have_pmids)
-    if missing:
-        extra = await PubMedClient(settings).fetch_by_pmids(
-            missing, norm.preferred_name or drug_name, norm.chembl_id
-        )
-        for doc in extra:
-            assign_doc_id(doc)
-        eligible.extend(extra)
-        print(f"Fetched {len(extra)} abstracts for {len(missing)} PMIDs cited by graph edges.")
-
-    if not eligible:
-        print("No vector-eligible documents; skipping Qdrant write.")
-        return
-
-    chunks = chunk_evidence(
-        eligible,
-        chunk_size=settings.chunk_size,
-        chunk_overlap=settings.chunk_overlap,
-        tagger=tagger,
-    )
-    _print_tag_coverage(chunks)
-    print(f"Chunked into {len(chunks)} pieces. Loading MedCPT + SPLADE encoders "
-          f"(first run downloads model weights, this can take a while)...")
-
-    embeddings = EmbeddingManager.from_settings(settings)
-    embeddings.load()
-
-    store = HybridVectorStore.from_settings(settings, embeddings)
-    n_indexed = store.index_chunks(chunks)
-    info = store.collection_info()
-    n_for_drug = store.count(drug_id=drug_id)
-    print(
-        f"Indexed {n_indexed} chunks into Qdrant collection '{info['name']}' "
-        f"(total points now: {info['points_count']}, points for {drug_id}: {n_for_drug})."
-    )
+    # -- Qdrant: all evidence (associations + literature) ---------------
+    if extraction is not None:
+        n_tagged = apply_extracted_tags(chunks, extraction.chunk_edge_ids, extraction.edges)
+        print(f"Tagged {n_tagged} chunks with extracted edge ids.")
+    if not (settings.qdrant_cluster_endpoint and settings.qdrant_api_key):
+        print("\nQdrant is not configured (QDRANT_CLUSTER_ENDPOINT / QDRANT_API_KEY): skipping the vector index. "
+              "The graph, extracted edges and concept links above were still written.")
+    else:
+        index_chunks_to_qdrant(settings, drug_id, chunks)
 
 
 def main() -> None:

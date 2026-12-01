@@ -23,7 +23,7 @@ from src.graph.builder import KnowledgeGraph
 from src.schemas.evidence import EvidenceDocument
 from src.schemas.graph import EntityType, GraphEdge
 
-_METHOD_RANK = {"edge": 0, "mesh": 1, "dict": 2}
+_METHOD_RANK = {"edge": 0, "extract": 1, "mesh": 2, "dict": 3}
 _MIN_TARGET_LEN = 3
 _MIN_DISEASE_LEN = 4
 _MIN_CONTAINMENT_LEN = 6
@@ -62,18 +62,18 @@ class EntityTagger:
         # pmid -> Tags (edge-derived)
         self._by_pmid: dict[str, Tags] = {}
         for edge in graph.edges:
-            if not edge.pmid:
-                continue
-            tags = self._by_pmid.setdefault(edge.pmid, Tags())
-            tags.edge_ids.add(edge_id_of(edge))
-            for node_id in (edge.source_id, edge.target_id):
-                entity = graph.entities.get(node_id)
-                if entity is None:
-                    continue
-                if entity.type == EntityType.TARGET:
-                    tags.add(node_id, "target", "edge")
-                elif entity.type == EntityType.DISEASE:
-                    tags.add(node_id, "disease", "edge")
+            # ``pmids`` holds every article behind a literature edge (PubTator evidence, extraction); ``pmid`` the first.
+            for pmid in dict.fromkeys(([edge.pmid] if edge.pmid else []) + list(edge.pmids or [])):
+                tags = self._by_pmid.setdefault(pmid, Tags())
+                tags.edge_ids.add(edge_id_of(edge))
+                for node_id in (edge.source_id, edge.target_id):
+                    entity = graph.entities.get(node_id)
+                    if entity is None:
+                        continue
+                    if entity.type == EntityType.TARGET:
+                        tags.add(node_id, "target", "edge")
+                    elif entity.type == EntityType.DISEASE:
+                        tags.add(node_id, "disease", "edge")
 
         self._targets: list[tuple[str, re.Pattern[str]]] = []
         self._diseases: list[tuple[str, re.Pattern[str], str]] = []  # id, regex, normalized label

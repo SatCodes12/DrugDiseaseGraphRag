@@ -43,7 +43,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Payload fields the retrieval tools (architecture §7.1) actually filter on.
-_KEYWORD_INDEX_FIELDS = ["doc_id", "source", "drug_ids", "target_ids", "disease_ids", "edge_ids"]
+# ``evidence_type`` is filtered on (known-indication masking excludes clinical_trial chunks), and Qdrant Cloud rejects
+# a filter on an unindexed field.
+_KEYWORD_INDEX_FIELDS = ["doc_id", "source", "drug_ids", "target_ids", "disease_ids", "edge_ids", "extracted_edge_ids", "evidence_type"]
 _ENTITY_ID_FIELDS = ("drug_ids", "target_ids", "disease_ids")
 
 
@@ -239,8 +241,13 @@ class HybridVectorStore:
         all_entity_ids: list[str] | None = None,
         source_filter: str | None = None,
         score_threshold: float | None = None,
+        exclude_evidence_types: list[str] | None = None,
     ) -> list[SearchResult]:
         """Run hybrid dense+sparse search with RRF fusion.
+
+        ``exclude_evidence_types`` drops chunks whose ``evidence_type`` payload is listed
+        (e.g. ``["clinical_trial"]`` to withhold direct drug->disease labels;
+        sbd/feature-indication-masking).
 
         ``entity_ids`` matches ANY of the ids in ``drug_ids``/``target_ids``/
         ``disease_ids`` (``MatchAny``) -- this is the graph-node -> text lookup
@@ -270,8 +277,15 @@ class HybridVectorStore:
             must.append(
                 models.FieldCondition(key="source", match=models.MatchValue(value=source_filter))
             )
+        must_not: list[models.Condition] = []
+        if exclude_evidence_types:
+            must_not.append(
+                models.FieldCondition(key="evidence_type", match=models.MatchAny(any=exclude_evidence_types))
+            )
         qdrant_filter = (
-            models.Filter(must=must or None, should=should or None) if (must or should) else None
+            models.Filter(must=must or None, should=should or None, must_not=must_not or None)
+            if (must or should or must_not)
+            else None
         )
 
         results = self._client.query_points(

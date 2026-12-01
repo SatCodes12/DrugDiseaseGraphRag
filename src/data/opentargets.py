@@ -84,7 +84,7 @@ class OpenTargetsClient:
         drug_name: str,
         chembl_id: str,
         *,
-        max_indications: int = 50,
+        max_indications: int = 150,
     ) -> list[EvidenceDocument]:
         """Retrieve Drug->Target mechanism-of-action and Drug->Disease indication evidence."""
         docs: list[EvidenceDocument] = []
@@ -176,6 +176,12 @@ class OpenTargetsClient:
             "UNKNOWN": None,
         }
 
+        # Most advanced stage first, so the cap never drops an approved indication. OpenTargets returns rows in no
+        # clinical order: with a plain first-50 cut, metformin lost type 2 diabetes (APPROVAL, row > 50 of 247) and
+        # aspirin kept few of its 30 approved indications (pain, back pain were lost). Fixed 2026-12-01.
+        stage_rank = {s: i for i, s in enumerate(
+            ["APPROVAL", "PHASE_3", "PHASE_2_3", "PHASE_2", "PHASE_1_2", "PHASE_1", "EARLY_PHASE_1", "UNKNOWN"])}
+        rows = sorted(rows, key=lambda r: stage_rank.get(r.get("maxClinicalStage"), len(stage_rank)))
         for row in rows[:max_indications]:
             disease = row.get("disease") or {}
             d_name = disease.get("name")

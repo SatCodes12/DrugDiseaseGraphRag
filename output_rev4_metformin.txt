@@ -1,0 +1,75 @@
+Revision 4: metformin, run of 2026-12-01 (after the OpenTargets indication-cap fix and re-ingestion)
+Command: uv run python -m src.agents.funnel_cli metformin --judge listwise --known-cap 10 --ctd
+Before the fix the same engine scored 6/10 (type 2 diabetes had no approved-indication edge).
+
+Funnel engine audit:
+  judge_mode: listwise
+  mask_known: False
+  model: openai:gpt-4.1-2025-04-14
+  listwise_ignored: 0
+  listwise_missing: 0
+  listwise_ignored_keys: []
+  listwise_prompt_chars: 105625
+  listwise_failed: False
+  judged: 30
+  judge_failed: 0
+  verdicts: {'supported': 26, 'weak': 4}
+  citation_drops: {'dropped_chunk_ids': 0, 'dropped_edge_ids': 0, 'dropped_quote': 1, 'downgraded': 0}
+  selected: 10
+  known_head: 0/0
+  known_cap: 10
+  known_cap_relaxed: False
+  adverse_weak_demoted: ['diabetic kidney disease', 'renal cell carcinoma']
+  answers_with_target_path: 2/10
+  status_counts: {'approved_indication': 1, 'investigational': 8, 'literature_reported': 1}
+  funnel: candidates=67 short_list=30 fillers_used=0 tiers={1: 37, 2: 30} vector_skipped=False
+
+Final answers (10; confidence is an ordinal mapping, not a probability):
+|   # | Disease                   | Status              | Verdict   |   Conf | Signals                        | PMIDs                      | Flags   | Target pathway                                                                                                                                                                                                                |
+|-----|---------------------------|---------------------|-----------|--------|--------------------------------|----------------------------|---------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+|   1 | type 2 diabetes mellitus  | approved_indication | supported |   0.85 | K(1.0) L31 P8544/c24 M17 V51 - | 35640743,25456737,28530702 |         | METFORMIN -INTERACTS_WITH-> CAPN10 -ASSOCIATED_WITH(pharmgkb)-> diabetes mellitus (+23 more; targets: ABCC8, CAPN10, CPA6, FMO5, GCK, HNF1B, INS, INSR, KCNJ11, NBEA, PPARA, PPARG, PRPF31, SLC2A2, SLC47A1, SLC47A2, TCF7L2) |
+|   2 | polycystic ovary syndrome | investigational     | supported |   0.85 | K(0.8) L10 P1793/c5 - V3 -     | 37791160,35640743,41384017 |         | None                                                                                                                                                                                                                          |
+|   3 | Obesity                   | investigational     | supported |   0.85 | K(0.8) L5 P1408/c12 M2 V10 -   | 33664666,37401946,33808460 |         | METFORMIN -INTERACTS_WITH-> BDNF -ASSOCIATED_WITH(disgenet)-> obesity disorder (+1 more; targets: BDNF, PPARG)                                                                                                                |
+|   4 | gestational diabetes      | investigational     | supported |   0.85 | K(0.8) L6 P521/c3 - - -        | 19436673,34804675,34589334 |         | None                                                                                                                                                                                                                          |
+|   5 | Insulin Resistance        | investigational     | supported |   0.85 | K(0.8) L3 P1073/c171 - V12 -   | 34053175,38155665,34557007 |         | None                                                                                                                                                                                                                          |
+|   6 | Neoplasms                 | investigational     | supported |   0.85 | K(0.6) L8 P2306/c22 - V21 -    | 37344841,35640743,38612893 |         | None                                                                                                                                                                                                                          |
+|   7 | inflammation              | literature_reported | supported |   0.7  | - L1 P1221/c20 - V7 -          | 33689478                   |         | None                                                                                                                                                                                                                          |
+|   8 | metabolic syndrome        | investigational     | supported |   0.85 | K(0.8) L2 P338/c8 - V3 -       | 33808460,25762117          |         | None                                                                                                                                                                                                                          |
+|   9 | Hyperglycemia             | investigational     | supported |   0.85 | K(0.8) L1 P377/c32 - V4 -      | 38324763                   |         | None                                                                                                                                                                                                                          |
+|  10 | prediabetes syndrome      | investigational     | supported |   0.85 | K(0.8) L1 P260/c2 - - -        | 35926099                   |         | None                                                                                                                                                                                                                          |
+
+Rationales:
+  1. type 2 diabetes mellitus: Metformin is the established first-line drug for type 2 diabetes, supported by thousands of articles directly reporting benefit, clear clinical guidelines, and multiple strong literature quotes. It is a known, approved indication, and evidence is unambiguous and overwhelming.
+  2. polycystic ovary syndrome: There is strong evidence from nearly 1800 PubMed articles and multiple guidelines that metformin treats polycystic ovary syndrome. Several literature quotes detail direct therapeutic benefit, and a clinical indication is recorded.
+  3. Obesity: Numerous articles, examples, and literature edges support that metformin is beneficial in obesity, with both direct and secondary effects discussed in clinical sources. There is supporting literature on use in pregnancy and metabolic syndrome with obesity.
+  4. gestational diabetes: Multiple randomized controlled trials and over 500 articles support metformin's beneficial effect in gestational diabetes. Literature quotes confirm efficacy and off-label but established use in this indication.
+  5. Insulin Resistance: The connection between metformin and the treatment of insulin resistance is directly supported by over 1000 articles, clear literature edges, and direct quotes showing a positive impact on insulin sensitivity.
+  6. Neoplasms: There is substantial epidemiological and experimental evidence showing metformin reduces incidence and mortality of neoplasms (cancer) and is actively studied as a potential adjuvant in cancer treatment.
+  7. inflammation: A high number of articles and clear literature quotes report a direct anti-inflammatory effect of metformin, supporting it as a treatment for inflammation.
+  8. metabolic syndrome: There is direct evidence of benefit for metabolic syndrome with metformin, including moderate-volume publications and quoted clinical associations. The drug is investigational but recognized for this use in clinical sources.
+  9. Hyperglycemia: Metformin's benefit in hyperglycemia is directly addressed in several publications, complemented by clear literature examples indicating clinical benefit in this condition.
+  10. prediabetes syndrome: Metformin is shown in clinical evidence to be effective in preventing progression from prediabetes to diabetes. Multiple articles and guidelines recommend its proactive use in prediabetes.
+
+Citation report:
+  chunk ids cited/valid: 13/13   edge ids cited/valid/verified in Neo4j: 11/11/11
+  evidence support (answers with at least one valid citation): 10/10 = 1.00
+
+Generated 67 candidate concepts for METFORMIN, judged 30 short-list candidates and selected 10. Answers by status: {'approved_indication': 1, 'investigational': 8, 'literature_reported': 1}.
+
+
+(Optional sanity check; CTD overlaps known indications and is not used by the engine.)
+
+CTD evaluation (66 ground-truth therapeutic associations in CTD):
+| Metric                     | Value   |
+|----------------------------|---------|
+| Precision@1                | 1.000   |
+| Precision@10               | 0.800   |
+| Recall@1                   | 0.015   |
+| Recall@10                  | 0.121   |
+| ROC-AUC                    | 0.750   |
+| CTD matches via MeSH ID    | 8       |
+| CTD matches via fuzzy name | 0       |
+| Groundedness               | n/a     |
+| Citation validity          | n/a     |
+
+  True positives in top 10: type 2 diabetes mellitus, polycystic ovary syndrome, Obesity, gestational diabetes, Insulin Resistance, Neoplasms, metabolic syndrome, Hyperglycemia

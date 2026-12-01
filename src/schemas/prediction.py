@@ -13,6 +13,7 @@ edge before the run ends.
 from __future__ import annotations
 
 import logging
+import re
 from enum import Enum
 from typing import Literal
 
@@ -161,15 +162,16 @@ class ScoredAssociation(BaseModel):
         le=1.0,
         description=(
             "Highest DisGeNET gene-disease score on the Drug-INHIBITS->Target-ASSOCIATED_WITH->Disease "
-            "paths in the graph; None when DisGeNET has no such edge. Set by the pipeline, never the "
-            "model; when set it replaces the model's ``confidence``."
+            "paths in the graph; None when DisGeNET has no such edge. Informational only: set by the "
+            "pipeline, never the model, and it does NOT replace ``confidence`` (a gene-disease score is "
+            "not a drug-disease score)."
         ),
     )
     gene_pathway_found: Literal["yes", "no"] = Field(
         default="no",
         description=(
             "'yes' when a DisGeNET Drug-INHIBITS->Target-ASSOCIATED_WITH->Disease path exists for this "
-            "disease (so ``confidence`` is the DisGeNET score), else 'no' (``confidence`` is the model's)."
+            "disease, else 'no'. Informational only; not used for ranking."
         ),
     )
     justification: str = Field(
@@ -186,6 +188,52 @@ class ScoredAssociation(BaseModel):
     inhibition_paths_found: int = Field(
         default=0, description="Number of Drug-INHIBITS->Target-ASSOCIATED_WITH->Disease paths found in the graph"
     )
+    # Additive fields written by the funnel engine (sbd/feature-judge-selection); defaults keep older producers valid.
+    known_status: str | None = Field(
+        default=None, description="approved_indication | investigational | literature_reported | novel (set by code, never the model)"
+    )
+    aliases: list[str] = Field(default_factory=list, description="Labels of near-duplicate diseases grouped into this answer")
+    tier: int | None = Field(default=None, description="Funnel tier: 1 = two or more independent evidence classes")
+    flags: list[str] = Field(default_factory=list, description="Funnel flags such as mechanism_only, conflicting_evidence")
+    verdict: str | None = Field(default=None, description="Judge verdict: supported | weak")
+    cited_chunk_ids: list[str] = Field(default_factory=list, description="Retrieved chunks the judge cited (verified)")
+    rationale: str = Field(default="", description="Judge rationale, 1-3 sentences")
+
+
+def rank_key(a: ScoredAssociation) -> tuple[bool, float]:
+    """The single ordering used by the pipeline, the CLI table and the CTD metrics:
+    predicted answers first, then by confidence (highest first, use ``reverse=True``)."""
+    return (a.predicted, a.confidence)
+
+
+_ANNOTATION_RE = re.compile(r"\s*\((?:known indication|known|indicated|label)[^)]*\)\s*$", re.IGNORECASE)
+
+
+def clean_disease_name(name: str) -> str:
+    """Strip annotations the model appends to a disease name, e.g. ``(known indication)``."""
+    return _ANNOTATION_RE.sub("", name).strip()
+
+
+def merge_duplicate_associations(associations: list[ScoredAssociation]) -> list[ScoredAssociation]:
+    """Stopgap dedupe by normalized disease name (agent-architecture.md §10, phase 0).
+
+    Keeps the highest-confidence row for each name, pooling evidence chains. It cannot
+    merge differently-named synonyms (e.g. "venous thrombosis" vs "venous thromboembolism");
+    that needs disease-concept canonicalization (phase 1).
+    """
+    merged: dict[str, ScoredAssociation] = {}
+    for a in associations:
+        a.disease_name = clean_disease_name(a.disease_name)
+        key = " ".join(a.disease_name.lower().split())
+        best = merged.get(key)
+        if best is None:
+            merged[key] = a
+            continue
+        keep, other = (a, best) if (a.predicted, a.confidence) > (best.predicted, best.confidence) else (best, a)
+        keep.evidence_chains = keep.evidence_chains + other.evidence_chains
+        keep.disease_id = keep.disease_id or other.disease_id
+        merged[key] = keep
+    return list(merged.values())
 
 
 # ------------------------------------------------------------------

@@ -104,6 +104,23 @@ Note: the "Known indication" column and CTD metrics are affected by the agent se
 
 ---
 
+## 4b. Revision 4: literature relation layer and the funnel engine (2026-12-01)
+
+Spec: `sbd/feature-literature-relation-layer/`. Ingestion now also pulls PubTator3 `treat`/`cause` relation counts
+for the drug (all of PubMed), writes them as `TREATS`/`CAUSES` edges with `source_api = 'pubtator3'`, and fetches the
+evidence abstracts behind the top 60 pairs into Qdrant. The funnel ranks by a printed evidence score.
+
+```bash
+# full re-ingestion (extraction and concept linking are opt-in flags)
+EXTRACT_LITERATURE_GRAPH=true LINK_CONCEPTS=true EXTRACTION_MAX_CHUNKS=250 uv run python -m src.graph.push_hybrid aspirin
+# engine, CTD sanity check; --known-cap 10 = no cap on known/literature-reported answers
+uv run python -m src.agents.funnel_cli aspirin --judge listwise --known-cap 10 --json out.json --ctd
+```
+
+Check the ingestion line `Literature relation layer (PubTator3, ...)`: kept treat relations, CAUSES edges written,
+how diseases were mapped (existing node / resolver confirmed by MeSH / new MeSH node) and evidence PMIDs attached.
+Set `PUBTATOR_ENABLED=false` to ingest without it. PubTator responses are cached in `data/pubtator_cache.json`.
+
 ## 5. Troubleshooting
 
 | Symptom | Likely cause |

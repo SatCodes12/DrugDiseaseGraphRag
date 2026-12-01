@@ -2,5 +2,6 @@ httpx>=0.27
 pydantic>=2.7
 pydantic-settings>=2.15.0
 tenacity>=8.2
-neo4j>=5.24
+neo4j>=6.4.1
+certifi>=2026.10.23
 python-dotenv>=1.0

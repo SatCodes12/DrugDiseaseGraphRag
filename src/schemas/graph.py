@@ -49,6 +49,16 @@ class EdgeType(str, Enum):
     ASSOCIATED_WITH = "associated_with"
     INTERACTS_WITH = "interacts_with"
     INDICATED_FOR = "indicated_for"
+    # Literature-extracted relations (sbd/feature-literature-graph-extraction)
+    TREATS = "treats"
+    PREVENTS = "prevents"
+    NO_EFFECT_ON = "no_effect_on"
+    CONTRAINDICATED_FOR = "contraindicated_for"
+    CAUSES = "causes"
+    # Disease-to-disease links written by the concept stage (sbd/feature-concept-clustering).
+    # Never drug-disease evidence.
+    SUBCLASS_OF = "subclass_of"
+    SIMILAR_TO = "similar_to"
 
 
 # Source-vocabulary -> canonical EdgeType. Extends the baseline's
@@ -133,6 +143,17 @@ class GraphEdge(BaseModel):
             "path ranking. None when the source provides no confidence/association score."
         ),
     )
+    # Provenance for literature-extracted edges (sbd/feature-literature-graph-extraction).
+    # Unset on curated edges.
+    evidence_type: str | None = None
+    pmids: list[str] = Field(default_factory=list)
+    chunk_ids: list[str] = Field(default_factory=list)
+    quotes: list[str] = Field(default_factory=list)
+    polarity: str | None = None
+    evidence_strength: str | None = None
+    support_count: int | None = None
+    extractor_model: str | None = None
+    extracted_at: str | None = None
 
     @field_validator("normalized_score")
     @classmethod

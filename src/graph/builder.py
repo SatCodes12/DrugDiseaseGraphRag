@@ -22,6 +22,7 @@ import logging
 from src.config.settings import Settings
 from src.data.chembl import ChEMBLClient
 from src.data.dgidb import DGIdbClient
+from src.data.disease_resolver import DiseaseResolver, ResolvedDisease, merge_resolved
 from src.data.disgenet import DisGeNETClient
 from src.data.ncbi_gene import NCBIGeneClient
 from src.data.normalizer import DrugNormalizer, NormalizedDrug
@@ -57,7 +58,10 @@ class KnowledgeGraph:
         if existing is None:
             self.entities[entity.id] = entity
             return entity
+        merged_sources = sorted(set(existing.attrs.get("source_ids", [])) | set(entity.attrs.get("source_ids", [])))
         existing.attrs.update(entity.attrs)
+        if merged_sources:
+            existing.attrs["source_ids"] = merged_sources
         return existing
 
     def add_edge(self, edge: GraphEdge) -> None:
@@ -88,6 +92,42 @@ class GraphBuilder:
         self._ncbi_gene = NCBIGeneClient(self._settings)
         self._disgenet = DisGeNETClient(self._settings)
         self._pubmed = PubMedClient(self._settings)
+        self._disease_resolver = DiseaseResolver(self._settings)
+        self._disease_info: dict[str, ResolvedDisease] = {}
+
+    async def _canonicalize_diseases(self, docs: list[EvidenceDocument]) -> None:
+        """Rewrite each doc's disease id/name to its canonical concept (sbd/feature-disease-canonicalization).
+
+        Runs before the graph is built, so Neo4j and the Qdrant chunk payloads (which read the same
+        graph via the entity tagger) end up with the same canonical ids. Never aborts ingestion.
+        """
+        pairs = [(d.disease_id, d.disease_name) for d in docs if d.disease_id or d.disease_name]
+        if not pairs:
+            return
+        try:
+            resolved = await self._disease_resolver.resolve_many(pairs)
+            merged = merge_resolved(r for r in resolved.values() if r is not None)
+        except Exception:
+            logger.exception("Disease canonicalization failed; keeping source disease ids")
+            return
+
+        n_rewritten = 0
+        for doc in docs:
+            res = resolved.get((doc.disease_id, doc.disease_name))
+            if res is None:
+                continue
+            concept = merged[res.canonical_id]
+            doc.metadata["source_disease_id"] = doc.disease_id
+            doc.metadata["source_disease_name"] = doc.disease_name
+            doc.disease_id = concept.canonical_id
+            doc.disease_name = concept.label
+            self._disease_info[concept.canonical_id] = concept
+            n_rewritten += 1
+        n_concepts = len(self._disease_info)
+        logger.info(
+            "Disease canonicalization: %d docs rewritten onto %d concepts (%d distinct source diseases)",
+            n_rewritten, n_concepts, len(set(pairs)),
+        )
 
     async def build(
         self, drug_name: str, *, fetch_literature: bool = True
@@ -163,6 +203,11 @@ class GraphBuilder:
 
         logger.info("Fetched %d raw evidence docs for %s", len(all_docs), preferred_name)
 
+        if self._settings.canonicalize_diseases:
+            await self._canonicalize_diseases(all_docs)
+
+        self._merge_target_ids(all_docs)
+
         # Step 4: normalize the structured-fact subset into a deduplicated graph.
         # (PubMed contributes prose only -- see architecture §3.3 -- so it must
         # not be part of this call or it would need graph-side handling too.)
@@ -189,6 +234,21 @@ class GraphBuilder:
     @staticmethod
     def _drug_id(norm: NormalizedDrug) -> str:
         return f"DRUG:{norm.chembl_id or norm.pubchem_cid or norm.preferred_name or norm.query}"
+
+    @staticmethod
+    def _merge_target_ids(docs: list[EvidenceDocument]) -> None:
+        """Give symbol-only target docs the Ensembl ID another source resolved.
+
+        OpenTargets keys targets by Ensembl ID while DGIdb/ChEMBL/PharmGKB only
+        have symbols, which would otherwise create two nodes for one gene.
+        """
+        symbol_to_ensembl: dict[str, str] = {}
+        for doc in docs:
+            if doc.target_ensembl_id and doc.target_symbol:
+                symbol_to_ensembl.setdefault(doc.target_symbol.upper(), doc.target_ensembl_id)
+        for doc in docs:
+            if doc.target_symbol and not doc.target_ensembl_id:
+                doc.target_ensembl_id = symbol_to_ensembl.get(doc.target_symbol.upper())
 
     @staticmethod
     def _target_id(doc: EvidenceDocument) -> str | None:
@@ -256,12 +316,26 @@ class GraphBuilder:
                 )
 
             if disease_id:
+                info = self._disease_info.get(doc.disease_id or "")
+                attrs: dict = {"disease_ontology_id": doc.disease_id}
+                if info is not None:
+                    attrs.update(
+                        {
+                            "canonical": True,
+                            "mesh_ids": info.mesh_ids,
+                            "umls_cuis": info.umls_cuis,
+                            "ancestors": info.ancestors,
+                        }
+                    )
+                src_id = doc.metadata.get("source_disease_id")
+                if src_id:
+                    attrs["source_ids"] = [src_id]
                 graph.add_entity(
                     Entity(
                         id=disease_id,
                         type=EntityType.DISEASE,
                         label=doc.disease_name or disease_id,
-                        attrs={"disease_ontology_id": doc.disease_id},
+                        attrs=attrs,
                     )
                 )
 

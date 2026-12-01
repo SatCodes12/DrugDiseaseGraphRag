@@ -27,6 +27,7 @@ from src.data.pubmed import PubMedClient
 from src.evaluation.accuracy import DrugMetrics, evaluate_prediction
 from src.evaluation.ctd import CTDClient
 from src.retrieval.graph_tools import Neo4jGraphReader
+from src.schemas.prediction import rank_key
 from src.vector.embeddings import EmbeddingManager
 from src.vector.store import HybridVectorStore
 
@@ -38,6 +39,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("drug", nargs="+", help="Drug name (multi-word names: just pass as-is)")
     parser.add_argument("--top-n", type=int, default=None, help="Rows in the results table (default from settings)")
     parser.add_argument("--model", type=str, default=None, help="OpenAI model id, e.g. gpt-4.1")
+    parser.add_argument(
+        "--mask-known",
+        action="store_true",
+        help="Withhold direct Drug->Disease labels (graph edges and clinical_trial chunks) so the run "
+        "measures prediction, not label recovery",
+    )
     return parser.parse_args(argv)
 
 
@@ -47,7 +54,7 @@ def _known_indication_ids(result: PipelineResult) -> set[str]:
 
 
 def _print_results_table(result: PipelineResult, top_n: int) -> None:
-    associations = sorted(result.prediction.associations, key=lambda a: (a.gene_pathway_found == "yes", a.confidence, a.predicted), reverse=True)[:top_n]
+    associations = sorted(result.prediction.associations, key=rank_key, reverse=True)[:top_n]
     known_ids = _known_indication_ids(result)
 
     rows = []
@@ -138,13 +145,16 @@ def _print_ctd_metrics(metrics: DrugMetrics, groundedness: float | None, citatio
         print(f"\n  True positives in top 10: {', '.join(metrics.true_positives_at_10)}")
 
 
-async def _run(drug_name: str, top_n: int | None, model_override: str | None) -> None:
+async def _run(drug_name: str, top_n: int | None, model_override: str | None, mask_known: bool = False) -> None:
     settings = Settings()
+    if mask_known:
+        settings.mask_known_indications = True
     model_name = model_override or settings.model_gpt_4_1
     model_id = f"openai:{model_name}"
     top_n = top_n or settings.agent_top_n_results
 
-    print(f"Running hybrid retrieval agent for '{drug_name}' using {model_id} ...")
+    mode = "MASKED (known indications withheld)" if settings.mask_known_indications else "OPEN (known indications visible)"
+    print(f"Running hybrid retrieval agent for '{drug_name}' using {model_id} ... mode: {mode}")
 
     embeddings = EmbeddingManager.from_settings(settings)
     embeddings.load_query_only()
@@ -173,7 +183,15 @@ async def _run(drug_name: str, top_n: int | None, model_override: str | None) ->
         drug_query_name = result.state.norm.preferred_name or drug_name
         gt_names = ctd.get_therapeutic_diseases(drug_query_name)
         gt_mesh = ctd.get_therapeutic_mesh_ids(drug_query_name)
-        metrics = evaluate_prediction(result.prediction, gt_names, gt_mesh)
+        # MeSH cross-references stored on the canonical Disease nodes enable the ID-match tier.
+        mesh_by_disease = await asyncio.to_thread(
+            graph_reader.get_disease_mesh_ids,
+            [a.disease_id for a in result.prediction.associations if a.disease_id],
+        )
+        metrics = evaluate_prediction(result.prediction, gt_names, gt_mesh, mesh_by_disease)
+        print(f"\nEvaluation mode: {mode}")
+        if settings.mask_known_indications:
+            print("  Note: direct labels are withheld, but PubMed/PharmGKB text may still mention indications.")
         _print_ctd_metrics(metrics, groundedness, citation_validity)
 
 
@@ -191,7 +209,7 @@ def main() -> None:
 
     args = _parse_args(sys.argv[1:])
     drug_name = " ".join(args.drug)
-    asyncio.run(_run(drug_name, args.top_n, args.model))
+    asyncio.run(_run(drug_name, args.top_n, args.model, args.mask_known))
 
 
 if __name__ == "__main__":

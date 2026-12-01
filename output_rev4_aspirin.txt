@@ -1,0 +1,101 @@
+Revision 4: aspirin, run of 2026-12-01 (after the OpenTargets indication-cap fix and re-ingestion)
+Command: uv run python -m src.agents.funnel_cli aspirin --judge listwise --known-cap 10 --ctd
+
+Funnel engine audit:
+  judge_mode: listwise
+  mask_known: False
+  model: openai:gpt-4.1-2025-04-14
+  listwise_ignored: 0
+  listwise_missing: 0
+  listwise_ignored_keys: []
+  listwise_prompt_chars: 108804
+  listwise_failed: False
+  judged: 30
+  judge_failed: 0
+  verdicts: {'supported': 27, 'weak': 3}
+  citation_drops: {'dropped_chunk_ids': 0, 'dropped_edge_ids': 0, 'dropped_quote': 3, 'downgraded': 0}
+  selected: 10
+  known_head: 0/0
+  known_cap: 10
+  known_cap_relaxed: False
+  adverse_weak_demoted: ['heart failure']
+  answers_with_target_path: 3/10
+  status_counts: {'approved_indication': 7, 'investigational': 3}
+  funnel: candidates=65 short_list=30 fillers_used=0 tiers={1: 39, 2: 25, 3: 1} vector_skipped=False
+
+Final answers (10; confidence is an ordinal mapping, not a probability):
+|   # | Disease                   | Status              | Verdict   |   Conf | Signals                                    | PMIDs                      | Flags                | Target pathway                                                                                                              |
+|-----|---------------------------|---------------------|-----------|--------|--------------------------------------------|----------------------------|----------------------|-----------------------------------------------------------------------------------------------------------------------------|
+|   1 | stroke disorder           | approved_indication | supported |   0.85 | K(1.0) L8 P2570/c38 M1 V15 N:NO_EFFECT_ON  | 35800088,36823655,36500502 | conflicting_evidence | ASPIRIN -INTERACTS_WITH-> F2 -ASSOCIATED_WITH(disgenet)-> stroke disorder                                                   |
+|   2 | myocardial infarction     | approved_indication | supported |   0.85 | K(1.0) L11 P2113/c34 M1 V20 N:NO_EFFECT_ON | 35344187,38137601,33706989 | conflicting_evidence | ASPIRIN -INHIBITS-> PTGS1 -ASSOCIATED_WITH(pharmgkb)-> myocardial infarction                                                |
+|   3 | cardiovascular disorder   | approved_indication | supported |   0.85 | K(1.0) L8 P1939/c36 - V7 -                 | 34824680,36232618,37931411 |                      | None                                                                                                                        |
+|   4 | coronary artery disorder  | approved_indication | supported |   0.85 | K(1.0) L5 P1203/c7 M4 V8 -                 | 37407118,34261738,28590311 |                      | ASPIRIN -INHIBITS-> PTGS1 -ASSOCIATED_WITH(pharmgkb)-> coronary artery disorder (+3 more; targets: GP6, NOS3, PTGS1, PTGS2) |
+|   5 | acute coronary syndrome   | approved_indication | supported |   0.85 | K(1.0) L1 P1709/c5 - V2 -                  | 37077602,34721032,37089879 |                      | None                                                                                                                        |
+|   6 | transient ischemic attack | approved_indication | supported |   0.85 | K(1.0) L2 P786/c2 - V1 -                   | 38753327,34432623,34414300 |                      | None                                                                                                                        |
+|   7 | Colorectal Neoplasms      | investigational     | supported |   0.85 | K(0.8) L5 P948/c4 - V5 N:NO_EFFECT_ON      | 35905195,31669590,34401469 | conflicting_evidence | None                                                                                                                        |
+|   8 | thrombotic disease        | approved_indication | supported |   0.85 | K(1.0) - P1780/c222 - V3 -                 | 37931411,41924688,34920734 |                      | None                                                                                                                        |
+|   9 | atrial fibrillation       | investigational     | supported |   0.85 | K(0.8) L2 P949/c2 - V1 -                   | 34261738,37091637,33706988 |                      | None                                                                                                                        |
+|  10 | preeclampsia              | investigational     | supported |   0.85 | K(0.6) L6 P1065/c12 - V5 -                 | 34209594,18081940,36924072 |                      | None                                                                                                                        |
+
+Rationales:
+  1. stroke disorder: A large body of clinical and literature evidence, including 2570 articles and many authoritative reviews and trials, directly supports aspirin as both a preventive and acute treatment for stroke. It is an approved indication despite some studies suggesting benefit may vary by population. The balance of evidence is clearly positive.
+  2. myocardial infarction: Extensive literature (over 2000 articles) and direct clinical guideline recommendations show aspirin treats and prevents myocardial infarction, with robust evidence for both acute and secondary prevention. This is a well-established approved indication and the benefit clearly outweighs any caveats.
+  3. cardiovascular disorder: Aspirin is a cornerstone drug for prevention and treatment across the cardiovascular disease spectrum, supported by nearly 2000 publications and guideline citations. The evidence is direct and overwhelming for benefit.
+  4. coronary artery disorder: Aspirin is directly supported as a preventive and treatment agent for coronary artery disease by more than 1200 articles and expert reviews, and is a mainstay of clinical recommendations. This is a textbook indication and is still widely used.
+  5. acute coronary syndrome: With over 1700 reporting articles and authoritative literature, aspirin's status as a first-line, guideline-recommended agent in acute coronary syndrome is clear. This is a highly supported approved indication with direct clinical benefit described.
+  6. transient ischemic attack: Aspirin has direct, strong literature support for treatment and prevention of transient ischemic attack, backed by more than 700 studies and clinical guidelines. The effect is especially established in secondary prevention.
+  7. Colorectal Neoplasms: Aspirin is strongly supported in the prevention of colorectal neoplasms by a large number of studies both experimental and observational, though some effects on survival remain debated. It is an investigational but well-known chemopreventive agent.
+  8. thrombotic disease: Consistent literature and text-mining evidence (over 1700 treat, 200+ cause articles) support the indication of aspirin in preventing and treating thrombotic disease, including numerous guidelines and clinical scenarios. The benefit is well established.
+  9. atrial fibrillation: There is direct clinical and text-mining evidence (949 treat, only 2 cause articles) showing aspirin is used in selected cases for atrial fibrillation when anticoagulation is not indicated. Its use is well-discussed in recent reviews.
+  10. preeclampsia: Aspirin has strong direct evidence for preventing preeclampsia, with multiple randomized and cohort studies supporting its use in high-risk pregnancies. It is widely recommended in guidelines for this setting.
+
+Citation report:
+  chunk ids cited/valid: 15/15   edge ids cited/valid/verified in Neo4j: 25/25/25
+  evidence support (answers with at least one valid citation): 10/10 = 1.00
+
+Generated 65 candidate concepts for ASPIRIN, judged 30 short-list candidates and selected 10. Answers by status: {'approved_indication': 7, 'investigational': 3}.
+
+
+(Optional sanity check; CTD overlaps known indications and is not used by the engine.)
+
+CTD evaluation (147 ground-truth therapeutic associations in CTD):
+| Metric                     | Value   |
+|----------------------------|---------|
+| Precision@1                | 1.000   |
+| Precision@10               | 0.900   |
+| Recall@1                   | 0.007   |
+| Recall@10                  | 0.061   |
+| ROC-AUC                    | 0.500   |
+| CTD matches via MeSH ID    | 9       |
+| CTD matches via fuzzy name | 0       |
+| Groundedness               | n/a     |
+| Citation validity          | n/a     |
+
+  True positives in top 10: stroke disorder, myocardial infarction, cardiovascular disorder, coronary artery disorder, acute coronary syndrome, transient ischemic attack, Colorectal Neoplasms, thrombotic disease, atrial fibrillation
+
+======================================================================
+All arms, same CTD matcher (MeSH id via PubTator autocomplete + OpenTargets xrefs, or repo fuzzy name), top 10:
+|---|---|---|---|---|---|
+| Rev2 agent (Nov 6, output.txt) | 0 | 0.4 | 0.4 | 0.027 | 0.25 |
+| Rev3 listwise (Nov 16, output_listwise_aspirin.txt) | 1 | 0.8 | 0.7 | 0.048 | 1.00 |
+| Web search (FDA/MedlinePlus/Cleveland Clinic) | 1 | 1.0 | 0.9 | 0.061 | 1.00 |
+| Plain LLM, no retrieval (owner's list) | 1 | 1.0 | 0.8 | 0.054 | 1.00 |
+| Raw PubTator treat count, no LLM | 1 | 1.0 | 0.8 | 0.054 | 1.00 |
+| Rev4 (this run, no known cap) | 1 | 0.8 | 0.8 | 0.054 | 1.00 |
+| Rev4 default known cap 5 (+MMR 0.7) | 1 | 0.8 | 0.7 | 0.048 | 1.00 |
+
+Internal rankings (wider than top 10):
+| Ranking | n | hits@10 | hits@20 | hits@30 | hits(all) | AP@30 |
+|---|---|---|---|---|---|---|
+| Rev3 pool order (69) | 69 | 7 | 11 | 12 | 18 | 0.72 |
+| Rev3 short list order (30) | 30 | 7 | 11 | 12 | 12 | 0.72 |
+| Rev4 pool order (evidence score) | 70 | 8 | 15 | 24 | 39 | 0.84 |
+| Rev4 short list order (evidence score) | 30 | 8 | 15 | 24 | 24 | 0.84 |
+| Rev4 judge listwise rank only | 30 | 8 | 15 | 24 | 24 | 0.83 |
+| Rev4 final order (RRF + MMR 0.7) | 30 | 8 | 16 | 24 | 24 | 0.78 |
+|   replay: RRF + MMR lambda=1.0 (judge-excluded removed) | 29 | 8 | 16 | 24 | 24 | 0.84 |
+|   replay: RRF + MMR lambda=0.85 (judge-excluded removed) | 29 | 8 | 16 | 24 | 24 | 0.83 |
+|   replay: RRF + MMR lambda=0.7 (judge-excluded removed) | 29 | 8 | 16 | 24 | 24 | 0.79 |
+|   replay: RRF + MMR lambda=0.5 (judge-excluded removed) | 29 | 8 | 15 | 24 | 24 | 0.80 |
+
+Note: the comparison tables above were computed before the indication-cap fix, when Rev4 scored 8/10. This run scores 9/10 (P@1 1.0, R@10 0.061), equal to web search.

@@ -1,237 +1,309 @@
 # Agent Architecture for Hybrid GraphRAG Retrieval
 
-**Companion to `hybrid-graphrag-architecture.md` · Draft for review**
+**Companion to `hybrid-graphrag-architecture.md` · Revision 2 (supersedes the 6 October 2026 draft)**
 
 - **Repository:** DrugDiseaseGraphRag
-- **Scope:** The retrieval + reasoning layer only (`hybrid-graphrag-architecture.md` §2, §7). Ingestion, Neo4j schema, Qdrant schema and the shared-ID contract are unchanged and are not repeated here — see that document for §1–§6.
-- **Date:** 6 October 2026
+- **Scope:** The retrieval, ranking and reasoning layer only (`hybrid-graphrag-architecture.md` §2, §7). Ingestion, the Neo4j and Qdrant schemas and the shared-ID contract are unchanged; see that document for §1-§6.
+- **Date:** 6 November 2026
+- **Status legend:** **[shipped]** exists in `src/` today · **[planned]** designed here, not built · **[bug]** shipped and wrong
 
-This document goes one level deeper than §7 of the architecture proposal: it specifies *how* the agent is built, not just which tools it has. It answers two questions the prior doc left open: what control flow turns "a graph and a vector store" into one hybrid retriever rather than two retrievers bolted together, and which orchestration framework should run it.
+## What changed from the first draft
 
----
+The first draft specified a typed state machine in which the LLM ran once, at the end. The shipped v1 followed that shape, and review of a real run (aspirin, `output.txt`) showed it ranks poorly. The failures are structural (§2), not prompt-tuning problems:
 
-## Summary
+1. Candidate generation discards almost all of the graph (8 paths kept out of 216 reachable diseases).
+2. The final score is a gene-disease score that overwrites the LLM's judgment, so the LLM does not affect the ranking.
+3. Disease nodes are not canonicalized, so one condition fills several top-10 slots.
+4. Evaluation numbers are computed on a different ordering than the one displayed, and are contaminated by `INDICATED_FOR` leakage.
 
-- **The agent is one typed state machine, not a free-form ReAct loop.** Stages are explicit nodes: overview → candidate paths (graph) → per-path evidence (vector) → gap-filling search → entity linking → synthesis → self-check. This is what makes the hybrid property structural instead of a prompting convention — the agent *cannot* synthesize before it has walked the graph, because the graph step is a typed predecessor node, not a tool it might skip.
-- **Framework: PydanticAI for the agent and tools, `pydantic-graph` for the stage control flow.** Not LangGraph. Reasons, in order of weight: (1) this is a single-agent, no-human-in-the-loop, no-concurrent-sub-agent workflow — the problem LangGraph is strongest at (multi-agent coordination, interrupts, long-running durability across process restarts) doesn't exist here; (2) `DrugDiseasePrevImpl` already runs on PydanticAI (`evidence_agent.py`), so staying on it keeps the tool layer, `DrugDiseasePrediction` schema, and the arm-comparison harness (`experiment/arms.py`) unchanged; (3) `pydantic-graph` gives the explicit staged flow above with typed inter-node state, which a bare PydanticAI `Agent.run` tool loop cannot express, closing the gap to LangGraph's main advantage for this use case. §9 has the full comparison and what would change the answer.
-- **Graph-RAG property preserved:** candidate `Drug → Target → (Pathway) → Disease` paths are proposed by Neo4j traversal before any LLM call, ranked by the §7.3 rule, and the LLM only ever reasons over paths it already has IDs for.
-- **Vector-RAG property preserved:** every candidate path is backed by a live hybrid (dense + sparse) Qdrant query scoped to that path's entity IDs, plus an open-ended fallback search for mechanisms the graph doesn't contain.
-- **Hybrid-ness is enforced by the state machine, not by instructions.** The LLM only sees evidence the pipeline has already joined across stores (`edge_id → doc_ids → chunk payload`); it does not independently decide whether to "use the graph" or "use the vector store."
-- **Output contract is unchanged:** `DrugDiseasePrediction` plus the `graph_edge_id` field already proposed in §7.4, so arms A–D in §8 of the architecture doc stay comparable.
-
----
-
-## 1. Why not a bare tool-calling loop
-
-`DrugDiseasePrevImpl`'s `evidence_agent.py` gives the LLM nine-odd tools and a system prompt that *describes* a workflow ("start with get_evidence_overview, then search...") but does not *enforce* it. Two consequences, both visible in that codebase:
-
-- Nothing stops the model from calling `search_evidence` first and never touching the structured lookups, or vice versa — the "hybrid" property is a suggestion in the prompt, not a property of the system. The separate `GroqReActAgent` baseline in `react_instructor_agent.py` shows the other extreme: a hand-rolled ReAct loop needed just to get *any* structure (`sufficient_information`, explicit `tool_calls`) out of a model that doesn't support native function calling.
-- The v2 runner caps tool calls at 25 as a blunt backstop against the model looping. There's no way to say "graph exploration gets at most 8 calls, evidence lookup gets at most 15" — the budget is global and flat.
-
-For a hybrid retriever specifically, that matters more than for a single-store RAG agent: if the model can reach `search_literature` before it has any graph paths, it will fall back to the old vector-only behavior whenever a query is easy to answer from text alone, and the graph becomes decorative. The fix is to make "propose paths first" a structural precondition, not a prompt instruction — which is what a typed graph of stages gives you and a tool loop doesn't.
+This revision keeps what worked (typed stages, deterministic retrieval, PydanticAI, SelfCheck gating, `DrugDiseasePrediction` as the stable output contract) and replaces the middle of the pipeline with a **funnel**: wide deterministic candidate generation, feature scoring, LLM judgment on a short list, and a hard cap of **10 final answers**.
 
 ---
 
-## 2. Stage graph
+## Summary of the design
+
+- **Funnel, not a single prompt.** About 100 candidate diseases are generated deterministically, scored on features, cut to about 30, judged by the LLM with retrieved evidence, then reduced to exactly **10** returned answers. Only the final 10 are visible to the user.
+- **The LLM judges; it does not search the whole graph, and it does not set the score alone.** The final score blends deterministic features with the LLM verdict. A non-LLM score may no longer silently override the LLM (the v1 defect), and the LLM may no longer promote a candidate with no support.
+- **One disease concept, one row.** Diseases are canonicalized to a concept (MONDO/MeSH cross-references) before ranking and before evaluation.
+- **Known indications are a signal, not a free pass.** They enter the candidate pool, are scored like everything else, and are capped in the final 10 (default 5; 0 in evaluation mode).
+- **Citations are chunk IDs, not model-typed PMIDs.** The model cites the evidence chunks it was shown. PMIDs are read from chunk payloads, and quotes are verified against chunk text.
+- **Framework unchanged:** PydanticAI for the LLM calls. Stages remain plain async functions over typed dataclasses (`pydantic-graph` was evaluated and not adopted; see §9).
+- **Output contract unchanged in shape:** `DrugDiseasePrediction`, with `associations` bounded to at most 10.
+
+---
+
+## 1. Lineage: what the previous implementations did
+
+| | `DrugDiseasePrevImpl` (v2) | First draft of this repo | Shipped v1 (`src/agents/pipeline.py`) | **This revision** |
+|---|---|---|---|---|
+| Control flow | One ReAct-style tool-calling agent, ~9 tools, global 25-call cap | Typed stage graph | Plain async functions per stage | Typed stages plus a bounded optional tool loop |
+| Retrieval | Model chooses tools over flat evidence (MongoDB or live APIs + Qdrant) | Graph first, then vector | Graph first (8 paths), then vector | Wide graph funnel, then vector for the short list |
+| Graph | None (`Drug -> Target -> Pathway` was a loose structure) | Neo4j | Neo4j | Neo4j plus canonical disease concepts |
+| LLM calls | Many (agent loop) | 1 (+ retries) | 2 (synthesize, then assess) | N parallel pointwise judgments (short list) plus 1 bounded loop, only if needed |
+| Output size | Unbounded ("include ALL diseases") | Unbounded | Unbounded | **Exactly 10** |
+| Known indications | Not present | Held out or included by arm | Always shown to the LLM, 50 of them | Candidate source, capped, maskable |
+| Baselines | 4 models x (pipeline, Tavily web search) | Arms A-D | None wired | Keep v2's web-search arm; add arms in §7 |
+
+What v2 did well and v1 lost: the model could iterate on retrieval and decide what to look up. What v1 fixed: grounding and traceability through shared IDs. The new design keeps v1's grounding and restores a bounded form of v2's iteration (§4.6).
+
+---
+
+## 2. Diagnosis of shipped v1 (from the aspirin run)
+
+Observed: 8 candidate paths from 216 reachable diseases; 50 known indications, of which 2 appear in the top 10; Olmsted syndrome ranked #1, three Olmsted rows and four VTE rows in the top 10; 0 PMIDs cited; P@10 = 0.30, Recall@10 = 0.02, ROC-AUC = 0.929.
+
+| # | Defect | Where | Effect |
+|---|---|---|---|
+| D1 **[bug]** | `LIMIT $limit` is applied in Cypher **before** the Python ranking, on one row per (target, disease) pair. The ranked order is computed over an arbitrary slice. | `graph_tools.py` `find_candidate_paths` | The LLM sees about 8 arbitrary pairs. Real indications (MI, stroke, CAD) never reach it. |
+| D2 **[bug]** | When a DisGeNET edge exists, `confidence` is overwritten with the DisGeNET **gene-disease** score, and DisGeNET-backed rows are sorted first. The assess prompt says the opposite (a gene-disease link must not raise confidence on its own). | `pipeline.py` `_assess_answers` | Ranking is a gene-disease lookup. Olmsted syndrome (TRPV3 gain-of-function) is #1. |
+| D3 | `Disease` nodes are not canonicalized; no MeSH/MONDO cross-references are stored. | ingestion, `graph/builder.py` | Duplicates fill slots; CTD ID-matching never fires (0 ID matches, 3 fuzzy). |
+| D4 | No direction of effect. `INHIBITS` a target is treated as equivalent to any `ASSOCIATED_WITH` gene-disease link. | schema | Loss-of-function and gain-of-function disease genetics are indistinguishable. |
+| D5 | Known indications are appended to the name (`"... (known indication)"`), producing duplicate rows, and only 2 of 50 are used. | `cli.py`, prompt | Wasted signal and noisy output. |
+| D6 | Table order and metric order differ. The table sorts by `gene_pathway_found`; metrics sort by `predicted` then `confidence`. | `cli.py` vs `accuracy.py` | P@1 = 1.0 while the displayed #1 is wrong. |
+| D7 | ROC-AUC is computed over only the agent's own ~10 outputs, not the disease universe. | `accuracy.py` | 0.929 is not comparable to any published number. |
+| D8 | `INDICATED_FOR` (OpenTargets/ChEMBL) is visible to the agent while being scored against CTD, which overlaps it. | pipeline + eval | Partly measures label copying (the leakage already named in `hybrid-graphrag-architecture.md` §8.1). |
+| D9 | Groundedness = share of cited edge IDs that exist in Neo4j. The model copies IDs it was handed, so this is near-vacuous. | `cli.py` | "1.00" carries little information. |
+| D10 | 0 PMIDs cited though 8 paths had literature. Likely the tier-3 drug-level backfill dominates (**unverified**; log `_match_tier` to confirm). The model free-types PMIDs and the pipeline filters them against what was shown. | `vector_tools.py`, prompt | The literature layer contributes nothing visible. |
+| D11 | Two LLM calls where the second overwrites the first. | `pipeline.py` | The synthesize stage's chains and confidences are mostly discarded. |
+
+---
+
+## 3. Funnel overview
 
 ```mermaid
-stateDiagram-v2
-  [*] --> Overview
-  Overview --> ProposePaths
-  ProposePaths --> NoPaths: zero candidate paths
-  ProposePaths --> GatherEvidence: paths found
-  NoPaths --> OpenSearch
-  GatherEvidence --> OpenSearch: coverage gap
-  GatherEvidence --> LinkEntities
-  OpenSearch --> LinkEntities
-  LinkEntities --> Synthesize
-  Synthesize --> SelfCheck
-  SelfCheck --> Synthesize: citation/edge check failed, retries left
-  SelfCheck --> [*]: emit DrugDiseasePrediction
+flowchart TD
+  A[Resolve drug] --> B[Candidate generation<br/>~100 diseases]
+  B --> C[Canonicalize to disease concepts]
+  C --> D[Feature scoring, no LLM]
+  D --> E[Short list ~30]
+  E --> F[Evidence retrieval per candidate]
+  F --> G[LLM pointwise judgment, parallel]
+  G --> H[Optional bounded tool loop<br/>uncertain candidates only]
+  H --> I[Blend scores, apply known-indication cap]
+  I --> J[Top 10]
+  J --> K[SelfCheck: deterministic]
+  K --> L[DrugDiseasePrediction, at most 10]
 ```
 
-| Node | Store(s) touched | Purpose | Typical tool calls |
-|---|---|---|---|
-| `Overview` | Graph | `get_drug_overview` — confirms the drug resolved, source status, rough reachability | 1 |
-| `ProposePaths` | Graph | `find_candidate_paths` — ranked Drug→Target→(Pathway)→Disease paths per §7.3 | 1 |
-| `GatherEvidence` | Vector | `get_edge_evidence` per surviving path (parallelizable); drops paths with no literature support below a floor | ≤ `top_k_paths` |
-| `OpenSearch` | Vector | `search_literature` — fallback when `ProposePaths` returned nothing, or a high-ranked path has thin literature coverage | 1–3 |
-| `LinkEntities` | Both | `link_entity` on any free-text mention the LLM introduces in its draft reasoning that isn't already an ID (e.g. a mechanism named in a fetched abstract but absent from the graph) | 0–5 |
-| `Synthesize` | — (LLM only) | One PydanticAI agent call with `output_type=DrugDiseasePrediction`, given only the joined evidence assembled so far | 1 |
-| `SelfCheck` | PubMed, Graph | `validate_pmids` on every cited PMID; checks every `graph_edge_id` the model stated actually exists; loops back to `Synthesize` with a correction prompt on failure (bounded retries) | 1–2 |
+| Stage | Store(s) | LLM? | Output | Status |
+|---|---|---|---|---|
+| 0 Resolve | Graph | no | `drug_id`, synonyms | **[shipped]** |
+| 1 Generate | Graph | no | ~100 `CandidateDisease` | **[planned]** (replaces D1) |
+| 2 Canonicalize | Graph (xrefs) | no | one row per disease concept | **[planned]** (needs ingestion work) |
+| 3 Score | Graph, Qdrant counts | no | feature vector and score per candidate | **[planned]** |
+| 4 Evidence | Qdrant | no | chunks with stable IDs for the short list | **[shipped]**, to be rescoped per candidate |
+| 5 Judge | - | yes (parallel) | verdict, chain, cited chunk IDs | **[planned]** (replaces synthesize + assess) |
+| 5b Tool loop | Graph, Qdrant | yes (bounded) | refined verdicts | **[planned]**, optional |
+| 6 Select | - | no | top 10, known-indication cap | **[planned]** |
+| 7 SelfCheck | Graph, Qdrant payloads | no | verified or repaired output | **[shipped]**, to be rewritten |
 
-This is the same sequence as the architecture doc's §7.2 sequence diagram, made explicit as typed nodes with typed state passed between them instead of a sequence of tool calls the model chooses on its own.
-
----
-
-## 3. Typed state
-
-`pydantic-graph` nodes share a single typed state object across the run — this is the part a bare PydanticAI `Agent` cannot express, and the main thing LangGraph would otherwise be reached for.
-
-```python
-@dataclass
-class RetrievalState:
-    drug_id: str
-    drug_name: str
-
-    # filled by Overview
-    source_status: dict[str, str] = field(default_factory=dict)
-
-    # filled by ProposePaths
-    candidate_paths: list[RankedPath] = field(default_factory=list)
-
-    # filled by GatherEvidence / OpenSearch
-    evidence_by_path: dict[str, list[EvidenceChunk]] = field(default_factory=list)
-    open_search_hits: list[EvidenceChunk] = field(default_factory=list)
-
-    # filled by LinkEntities
-    resolved_mentions: dict[str, str] = field(default_factory=dict)  # text -> canonical ID
-
-    # budgets, decremented by each node
-    tool_calls_remaining: int = 25
-    synth_retries_remaining: int = 2
-
-    # SelfCheck findings, consumed by the Synthesize retry
-    validation_errors: list[str] = field(default_factory=list)
-```
-
-- `RankedPath` and `EvidenceChunk` are thin wrappers around the existing `GraphEdge` (`src/schemas/graph.py`) and the Qdrant payload shape from §5.3 of the architecture doc — no new entity schema, just the join already specified in §6.
-- Each node receives `GraphRunContext[RetrievalState, AgentDeps]`, where `AgentDeps` is the existing-shaped dependency container (Neo4j driver, Qdrant client, settings) — a direct extension of `EvidenceDeps` in `DrugDiseasePrevImpl/src/agents/deps.py`, not a replacement.
-- Per-node budgets (last row of the table in §2) are enforced by decrementing `tool_calls_remaining` inside each node and routing to `Synthesize` early if it hits zero, rather than the global 25-call cap applied uniformly across every tool as in v2.
+Budgets (settings, with defaults): `candidate_pool = 100`, `rerank_k = 30`, `final_n = 10`, `known_cap = 5`, `tool_loop_max_calls = 8`.
 
 ---
 
-## 4. Tool contracts
+## 4. Stage specifications
 
-Unchanged from architecture doc §7.1, restated here as the actual function signatures the `GatherEvidence` / `OpenSearch` / `LinkEntities` nodes call (these remain plain PydanticAI tools — `pydantic-graph` nodes call into a PydanticAI `Agent` or into typed functions directly, they don't need to re-implement retrieval):
+### 4.1 Candidate generation (replaces `find_candidate_paths`)
 
-```python
-async def get_drug_overview(drug_id: str) -> DrugOverview: ...
+Each candidate is a **disease**, not a (target, disease) pair. Union of these sources, each tagged on the candidate (`sources: set[str]`):
 
-async def find_candidate_paths(
-    drug_id: str, max_hops: int = 3, limit: int = 50
-) -> list[RankedPath]: ...
-
-async def expand_entity(
-    entity_id: str, edge_types: list[EdgeType] | None = None
-) -> list[GraphEdge]: ...
-
-async def get_edge_evidence(
-    edge_id: str, query: str | None = None, k: int = 5
-) -> list[EvidenceChunk]: ...
-
-async def search_literature(
-    query: str, entity_ids: list[str] | None = None, k: int = 10
-) -> list[EvidenceChunk]: ...
-
-async def link_entity(text: str, entity_type: EntityType) -> str | None: ...
-
-async def validate_pmids(pmids: list[str]) -> dict[str, bool]: ...
-```
-
-Only `Synthesize` runs an LLM. Every other node is deterministic retrieval code with no model call — which is also why per-node tool budgets are meaningful: a graph or vector lookup doesn't "decide" to call itself twice, so most of the 25-call budget concern from v2 disappears outside `GatherEvidence`'s fan-out over paths.
-
----
-
-## 5. Where web search fits
-
-`plan.md` §2.4 and the v2 `GroqReActAgent`'s `build_tavily_tool` already establish the pattern: Tavily is a *fallback* source, not a replacement for the structured APIs. In this architecture it sits inside `OpenSearch`, gated the same way the architecture doc's §7.2 "mechanism missing from the graph" branch describes:
-
-- `OpenSearch` is only entered when `ProposePaths` returns zero paths, or when a path that ranked highly has fewer than some threshold of supporting chunks from `get_edge_evidence`.
-- It is domain-restricted the same way `ArmConfig.allowed_search_domains` restricts it in v2 (PubMed, ClinicalTrials.gov, OpenTargets, DGIdb, PharmGKB, EBI, UniProt) so it supplements rather than competes with the curated sources.
-- Results from `OpenSearch` carry no `graph_edge_id` and are surfaced to `Synthesize` as literature-only evidence, same as the architecture doc's §7.4 "literature-only chains" rule — so arm comparisons (§8) aren't contaminated by web results masquerading as graph-grounded ones.
-
-This keeps Tavily as the extension point `plan.md` scoped it to be, without making it a first-class retrieval path that the graph/vector hybrid has to account for in ranking.
-
----
-
-## 6. Output and evaluation compatibility
-
-- `Synthesize` still targets `output_type=DrugDiseasePrediction` (`DrugDiseasePrevImpl/src/schemas/prediction.py`), extended with `MechanisticEdge.graph_edge_id: str | None` exactly as architecture doc §7.4 specifies.
-- `SelfCheck` is new relative to v2: it runs `validate_pmids` and a `graph_edge_id` existence check *before* the run ends, and on failure re-enters `Synthesize` with the specific failures listed (bounded by `synth_retries_remaining`). v2 validates PMIDs as just another tool the model may or may not call; here it's a mandatory gate, which should reduce the "do not fabricate PMIDs" failure mode the v2 prompt currently only asks nicely for.
-- Arms A–D (architecture doc §8.1) map onto this graph by disabling nodes rather than tools:
-  - **A. Vector only** — skip `Overview`/`ProposePaths`/`GatherEvidence`, enter directly at `OpenSearch`.
-  - **B. Graph only** — skip `OpenSearch`/vector calls inside `GatherEvidence` (paths proposed but unevidenced, or evidenced only by graph edge properties).
-  - **C. Hybrid** — full graph above, `INDICATED_FOR` edges excluded from `ProposePaths`.
-  - **D. Hybrid + indications** — full graph, `INDICATED_FOR` included.
-  
-  This is a cleaner ablation mechanism than v2's `ArmConfig(uses_web_search=...)` flag toggling, because each arm is a different entry point into the same typed graph rather than a different tool allowlist layered onto one prompt.
-
-**Implementation note (2026-10-07):** the shipped v1 (`src/agents/pipeline.py`, `src/retrieval/graph_tools.py`) does not implement the A–D entry-point toggle above. It runs what's closest to **Arm D** unconditionally: `get_known_indications` fetches the direct `INDICATED_FOR` edges and feeds them into the agent's context as a clearly-labeled, separate "KNOWN INDICATIONS" section (distinct from the mechanistic `CANDIDATE GRAPH PATHS`), rather than holding them out. This was a deliberate choice after review — holding out information the graph actually contains, with no way to see or use it, didn't make sense as a default for a single-drug exploratory tool; the arms A–D framing is more valuable as an *evaluation* tool (comparing configurations against CTD, §7) than as the retrieval agent's everyday behavior. The CLI's results table flags which predicted associations matched a known-indication edge, and prints a reminder that CTD precision/recall partly measures whether the agent can see a label CTD effectively duplicates (architecture doc §8.1's exact leakage concern) rather than purely measuring graph+vector reasoning. Arm-style ablation (hide `INDICATED_FOR` for a clean Arm C read) remains future work, not yet wired to a flag.
-
----
-
-## 7. CTD ground-truth evaluation
-
-This closes the loop the project memory has had marked as deferred: CTD evaluation runs against the agent's **final** `DrugDiseasePrediction`, the same point `DrugDiseasePrevImpl/src/evaluation/accuracy.py` already consumes — nothing about this section changes once the graph in §2 exists, because evaluation only ever sees the output, never the run.
-
-**Where it sits.** Outside the agent graph entirely, as a batch step after the orchestrator finishes a drug set — not a `pydantic-graph` node, and not something `SelfCheck` calls. The agent must never see CTD during a run: that's the same leakage boundary architecture doc §8.1 already draws around OpenTargets `INDICATED_FOR` edges, extended to the ground truth itself. This matches the "Evaluation" layer already named (but unbuilt) in architecture doc §2's layer table and scheduled in architecture doc §9 Phase 5.
-
-**Ground truth loader.** Port `DrugDiseasePrevImpl/src/data/ctd.py` (`CTDClient`) essentially unchanged — it already parses `CTDRecord.disease_id` (a MeSH ID, e.g. `MESH:D003920`) out of the TSV, it's just unused for lookup today since v2 only indexed by drug/disease *name*. The one addition: also index `drug_lower -> {mesh_id}` so the therapeutic set can be joined against `Disease.mesh_ids` from the graph schema (architecture doc §3.2, §4.1) instead of only matching name strings.
-
-**Matching — two tiers, same intent as architecture doc §8 ("report what share of matches used each method"):**
-
-1. **ID match (new).** For each `ScoredAssociation`, resolve its `disease_id` to a graph `Disease` node and read its `mesh_ids` property. If any of them intersects the drug's CTD therapeutic MeSH-ID set, it's a match — exact, no fuzzing, and no dependency on how either side spelled the disease name.
-2. **Fuzzy fallback (ported as-is).** For associations where `disease_id` didn't resolve to a graph node at all — most likely literature-only chains from `OpenSearch`, or anything `LinkEntities` couldn't link — fall back to `accuracy.py`'s `_deep_normalize_disease` + `rapidfuzz.fuzz.token_sort_ratio` (threshold 80) exactly as it runs today.
-3. The evaluation report records which tier matched each hit, so the ID-match rate is visible per architecture doc §10.1's risk about incomplete MONDO↔MeSH mapping.
-
-**Metrics — reusing v2 unchanged, plus two new ones this design makes computable:**
-
-- **Accuracy**, verbatim from `accuracy.py`: `DrugMetrics` / `AggregateMetrics` / `aggregate_metrics` — Precision@1, Precision@10, Recall@1, Recall@10, ROC-AUC over `ScoredAssociation.confidence`. These functions only read `DrugDiseasePrediction`, so porting them requires no change for this agent's output beyond the `graph_edge_id` field already specified in §6.
-- **Groundedness** (architecture doc §8.2, now concretely wired): share of `MechanisticEdge`s with a non-null `graph_edge_id` that `SelfCheck` confirmed actually exists in Neo4j — i.e. this metric is a report of `SelfCheck`'s own gate outcomes, not a second independent check.
-- **Citation validity**, stricter than v2's "PMID exists": share of cited PMIDs that both pass `validate_pmids` *and* appear in the `doc_ids` of the specific `graph_edge_id` they were cited for (architecture doc §6's consistency contract). v2 only checked the PMID was real, not that it supported the claimed edge.
-- **Candidate novelty** (architecture doc §8.2): predictions absent from CTD but backed by a `graph_edge_id` path above a ranking threshold — surfaced for manual review, never penalized.
-
-**Per-arm reporting**, matching architecture doc §8.1 exactly: arms A–D (mapped to entry points per §6 of this doc) each get an independent `AggregateMetrics`. The one number that is *not* per-arm is graph reachability — "how many CTD positives are reachable via the graph without `INDICATED_FOR` edges" is computed once, directly from Neo4j, since it's a property of the graph, not of any arm's run.
-
----
-
-## 8. Observability
-
-`DrugDiseasePrevImpl`'s `.venv` already has `logfire` and `pai` (Pydantic AI's CLI) installed, suggesting Logfire was evaluated or used for tracing. PydanticAI's native Logfire integration instruments both `Agent.run` calls and `pydantic-graph` node transitions with no extra code, which is relevant here specifically because this architecture introduces multiple nodes with budgets and retries where "why did this drug take 40 seconds and 3 retries" needs to be answerable per-node, not just per-run. This is a reason in favor of staying in the PydanticAI ecosystem rather than a point specific to graphs.
-
----
-
-## 9. Implementation plan (design only — no code in this pass)
-
-| Phase | Scope |
-|---|---|
-| 1 | Define `RetrievalState`, `RankedPath`, `EvidenceChunk` as `pydantic-graph` state types; stub all seven nodes with their typed transitions, no tool bodies yet |
-| 2 | Wire existing/ported tool implementations (§4) into `ProposePaths`, `GatherEvidence`, `OpenSearch`, `LinkEntities` |
-| 3 | `Synthesize` as a PydanticAI `Agent[AgentDeps, DrugDiseasePrediction]` called from inside the graph node, reusing the existing system prompt structure from `evidence_agent.py` with the workflow section removed (the graph now enforces order, so the prompt only needs to describe the output contract) |
-| 4 | `SelfCheck` gate + bounded retry back to `Synthesize` |
-| 5 | Arm wiring per §6 of this document; verify arms A–D still produce comparable `DrugDiseasePrediction` outputs for the CTD evaluation in §7 |
-| 6 | Port `CTDClient` and `accuracy.py` per §7; add MeSH-ID indexing to the ground-truth loader |
-
-This sequencing is deliberately left unscheduled relative to the architecture doc's own §9 (entity resolution, document store, vector layer) — this agent cannot be built until those phases land, since `ProposePaths` and `GatherEvidence` depend on the Neo4j/Qdrant schemas those phases produce.
-
----
-
-## 10. Framework comparison: PydanticAI (+ `pydantic-graph`) vs LangGraph
-
-| Dimension | PydanticAI + `pydantic-graph` | LangGraph |
+| Source | Method | Notes |
 |---|---|---|
-| Fit for this workload | Single agent, single LLM call per run (`Synthesize`), deterministic retrieval nodes around it — exactly `pydantic-graph`'s target shape: typed nodes, typed shared state, no concurrency between agents | Built for stateful multi-agent coordination, cyclical multi-LLM workflows, human-in-the-loop interrupts — all absent from this design |
-| Continuity with existing code | Direct extension of `evidence_agent.py`, `deps.py`, `prediction.py` — no rewrite of the tool layer or output schema | Would require re-expressing tools, deps and the agent loop in LangGraph's node/edge model; `DrugDiseasePrediction` as `output_type` has no direct LangGraph equivalent (structured output is bolted on via a model wrapper, not native) |
-| Type safety | Pydantic models end-to-end: tool args, tool returns, state, output. Matches this project's existing style (every schema in `src/schemas/` is already Pydantic) | Possible but not the framework's center of gravity; state is typically a `TypedDict`/dict passed through nodes |
-| Durability across process restarts | Available via third-party integration (Temporal, DBOS, Prefect, Restate) if ever needed, but not required here — one drug's retrieval run completes in seconds to low minutes | Native strength — checkpointing, resumable graphs, replay. Valuable for long-running or human-reviewed workflows; this pipeline is neither |
-| Operational cost | Reported as the lighter-weight, lower-latency option for single-agent extraction/retrieval workloads in current framework comparisons | Heavier runtime and steeper learning curve, which pays off specifically for multi-agent/human-review cases |
-| When this answer would flip | If `plan.md` §2.5's disease→drug reasoning direction, or §3.1's EHR integration, turns into genuinely separate cooperating agents (e.g. a drug-centric agent and a disease-centric agent negotiating over shared state, or a clinician-review interrupt step) — that is squarely LangGraph's strength and PydanticAI's graph module does not aim to cover it |
+| `target_mediated` | Aggregate by disease: all targets of the drug that have an `ASSOCIATED_WITH` edge to the disease, with edge scores. Rank **in Cypher before `LIMIT`**. | Fixes D1. Keep all supporting targets per disease. |
+| `k_paths` | K diverse shortest loopless paths between the drug and candidate diseases (K-Paths, Yen's algorithm with a relational-diversity penalty). | Training-free; adds multi-hop routes through pathways. |
+| `similar_drugs` | Drugs sharing targets (Jaccard on target sets) and the diseases they treat. | **Only works if the graph holds many drugs.** Ingestion is per drug (`push_hybrid`), so this requires broader ingestion or a PrimeKG-style base graph. Skip gracefully if the graph has fewer than about 50 drugs. |
+| `known_indication` | Direct `INDICATED_FOR` edges. | Flagged `is_known = True`; removed from the pool entirely in mask mode (§7). |
+| `kge_prior` (optional) | Link-prediction score from a KGE model trained on the graph, or TxGNN scores. | Cheap recall booster; also an evaluation arm. |
 
-**Recommendation:** PydanticAI for the agent and tools, `pydantic-graph` for the stage control flow in §2. Revisit only if the roadmap items above (multi-agent negotiation, human review gates, cross-process durability) become real requirements rather than `plan.md` possibilities.
+### 4.2 Canonicalization
 
-Sources consulted: [LangGraph vs PydanticAI: Key Differences (2026)](https://agentsindex.ai/compare/langgraph-vs-pydanticai), [PydanticAI vs LangGraph: Two Production Bets](https://automationswitch.com/ai-workflows/pydanticai-vs-langgraph), [Pydantic AI multi-agent applications guide](https://pydantic.dev/docs/ai/guides/multi-agent-applications/), [Build durable agents with Restate and Pydantic AI](https://pydantic.dev/articles/restate-durable-execution-pydanticai).
+- Ingestion stores cross-references on every `Disease` node: `mondo_id`, `efo_id`, `mesh_ids`, `umls_cui`, plus ancestors at a fixed level.
+- Candidates are merged into **concepts** by shared xref, then by ontology ancestor when siblings are near-synonyms (for example venous thrombosis, venous thromboembolism, thromboembolism). The representative is the most specific, best-supported member; the others are recorded as `aliases`.
+- This is the prerequisite for ID-based CTD matching and for a meaningful top 10.
+
+### 4.3 Feature scoring (no LLM)
+
+Per candidate concept, computed from the graph and Qdrant counts:
+
+| Feature | Meaning |
+|---|---|
+| `n_targets` | distinct drug targets linked to the disease |
+| `dt_strength` | strength of drug-target edges (potency or normalized score) |
+| `td_strength` | gene-disease association strength (OpenTargets overall and genetic scores; DisGeNET) **as one feature among many** |
+| `direction_ok` | whether drug action (inhibit or activate) is compatible with disease mechanism; `null` when the source gives no direction (**do not guess**) |
+| `pathway_overlap` | shared Reactome pathways between targets and the disease |
+| `similar_drug_support` | similar drugs (4.1) that treat it |
+| `literature_cooccur` | count of Qdrant chunks tagged with both drug and disease IDs |
+| `n_sources` | independent sources supporting the candidate |
+| `degree_penalty` | log of disease node degree (popularity correction) |
+| `is_known`, `clinical_phase` | known-indication status and highest phase if the edge carries it (**verify what `normalized_score` encodes on `INDICATED_FOR` edges**) |
+
+Scoring model: start with hand-set weights; replace with logistic regression fit on other drugs with leave-drug-out validation once the batch evaluation (§7) exists. The score is the sole basis for the cut from ~100 to ~30. It also provides the AUPRC and Recall@50 reported in §7.
+
+### 4.4 Evidence retrieval
+
+Reuse the shipped tiered `get_path_evidence`, but scoped per candidate concept and with:
+- every chunk given a stable `chunk_id` that is shown to the model;
+- the match tier logged (D10), and tier-3 (drug-only) chunks labeled as such in the prompt so the model cannot treat them as disease-specific evidence.
+
+### 4.5 LLM judgment (replaces synthesize + assess)
+
+One PydanticAI call **per short-list candidate**, run concurrently (bounded by a semaphore). Input: the drug, the candidate's graph paths with edge IDs, its features, and its labeled chunks. Output, validated by Pydantic:
+
+```python
+class CandidateJudgment(BaseModel):
+    disease_concept_id: str
+    verdict: Literal["supported", "weak", "unsupported", "contraindicated"]
+    mechanism_consistent: bool          # drug action compatible with disease mechanism
+    chain: list[MechanisticEdge]        # reuse existing edge type; graph_edge_id only if copied
+    cited_chunk_ids: list[str]          # must be a subset of the chunks shown
+    key_quote: str | None               # must be a substring of a cited chunk
+    justification: str                  # 1-3 sentences
+```
+
+Rules in the prompt:
+- Gene-disease association alone does not establish therapeutic relevance.
+- A known indication is reported as known; do not present it as a discovery.
+- Cite chunk IDs only; PMIDs are derived from chunk payloads by code.
+- `unsupported` or `contraindicated` verdicts demote the candidate regardless of feature score.
+
+Optional **refute pass** (adversarial, after RareAgent): a second call per top candidate asked to argue against the association using the same evidence; a strong refutation lowers the verdict. Enable only if the evaluation shows judge over-confidence.
+
+### 4.6 Bounded tool loop (optional)
+
+For candidates the judge marks `weak` with high feature score, or where chunks are thin, run a PydanticAI agent with a budget (`tool_loop_max_calls`) and a closed toolset: `expand_entity`, `get_edge_evidence`, `search_literature`, `link_entity`, a few **templated** Cypher queries (never free-form Cypher). This restores v2's iterative retrieval without v2's unbounded exploration. Build last; evaluate it as its own arm.
+
+### 4.7 Selection
+
+1. Final score = calibrated blend of the feature score and the judgment (verdict-mapped), fixed by validation, never a single source overriding.
+2. Deduplicate by concept.
+3. Apply `known_cap` to concepts with `is_known`; unfilled slots go to novel candidates.
+4. Take the top **10**. Tag each `known` or `novel`.
+5. Table order, `DrugDiseasePrediction.associations` order and metric order all use this one `rank_key` (fixes D6).
+
+### 4.8 SelfCheck (deterministic, no retry loop)
+
+- `graph_edge_id` values exist in Neo4j (kept).
+- `cited_chunk_ids` are a subset of the chunks shown; PMIDs are taken from payloads.
+- `key_quote` is a substring of a cited chunk; otherwise the quote is dropped and the candidate's evidence downgraded.
+- On failure, repair by dropping the invalid field rather than re-prompting. The old synthesize-retry loop is removed.
+
+Reported metrics:
+- **Groundedness:** share of non-null `graph_edge_id`s that exist.
+- **Evidence support:** share of final answers with at least one valid cited chunk from a disease-specific tier.
+- **Citation validity:** cited PMIDs that exist and appear in the cited chunk's own payload.
 
 ---
 
-## 11. Open questions for review
+## 5. Output contract
 
-1. Should `GatherEvidence`'s per-path fan-out (`get_edge_evidence` for each surviving candidate path) run concurrently, and if so, is there a Qdrant Cloud free-tier rate limit worth budgeting for (same 1 GiB RAM constraint noted in architecture doc's README excerpt)?
-2. What is the evidence-count floor below which `GatherEvidence` considers a path's literature support "thin" and triggers `OpenSearch`? This is a new tunable this design introduces that v2/architecture-doc didn't need, since v2 had no graph-first gating.
-3. Should `SelfCheck` failures that exhaust `synth_retries_remaining` emit a prediction with a flagged `low_confidence`/`unverified_citations` marker, or drop the offending chain entirely? Affects how arms A–D's groundedness metric (architecture doc §8.2) should be read.
-4. Does the arm-as-entry-point design in §6 fully replace `ArmConfig.arm_type`/`uses_web_search`, or should the existing `ArmConfig` model be kept as a thin wrapper that picks an entry node, to avoid touching `experiment/orchestrator.py` and `runner.py`?
-5. When a predicted disease's `mesh_ids` is empty (MONDO node never got an MeSH cross-reference), should §7's fuzzy fallback also try EFO/UMLS cross-references before falling back to name matching, or is that extra tier not worth the complexity versus just reporting a lower ID-match rate?
+`DrugDiseasePrediction` is unchanged except:
+
+- `associations: list[ScoredAssociation]` with `max_length = 10`.
+- `ScoredAssociation` gains `is_known: bool`, `aliases: list[str]`, `sources: list[str]`, `cited_chunk_ids: list[str]`, and drops the DisGeNET-override fields (`disgenet_score` becomes an informational feature, `gene_pathway_found` is removed).
+- `confidence` is the final blended score; it is never overwritten after selection.
+- The wide scored pool (~100) is written to a separate internal artifact (`CandidatePool`), not to the prediction, so wide metrics can be computed without widening the answer.
 
 ---
 
-*Draft proposal for DrugDiseaseGraphRag's agent layer. Builds on `hybrid-graphrag-architecture.md` (29 September 2026) and the agent code in `DrugDiseasePrevImpl` as of 6 October 2026.*
+## 6. Where web search fits
+
+Unchanged in intent: Tavily is a fallback and an evaluation baseline, not a first-class path. It is available only inside the optional tool loop (4.6) and in the web-search baseline arm, domain-restricted as in v2 (`ArmConfig.allowed_search_domains`). Web results carry no `graph_edge_id` and are labeled literature-only.
+
+---
+
+## 7. Evaluation
+
+CTD runs outside the agent, as a batch step. The agent must never see CTD.
+
+**Modes.**
+- **Mask mode (prediction):** `INDICATED_FOR` edges for the evaluated drug are removed from candidate generation and from the LLM's view. This is the clean measure of mechanism and literature reasoning, and `known_cap = 0`.
+- **Open mode (recovery):** known indications are visible. Measures how well the system reproduces and prioritizes what is already known.
+
+**Matching.** MeSH ID via the canonical concept's `mesh_ids` first (after 4.2), fuzzy name as fallback; report the share of matches by tier.
+
+**Metrics.**
+
+| Metric | Computed on | Why |
+|---|---|---|
+| Precision@10, Hits@10, MRR | final 10 | what the user sees |
+| Recall@50/100, AUPRC, AUROC | the internal scored pool (~100) plus sampled negatives from the reachable-disease universe | separates candidate-generation quality from LLM ranking |
+| Groundedness, evidence support, citation validity | final 10 (4.8) | grounding |
+| Novelty | final 10 not in CTD but backed by a graph path above threshold | surfaced for manual review, never penalized |
+| Known fraction | final 10 | confirms the cap works |
+
+Recall@10 is capped at 10 / |CTD set| and is not the headline number.
+
+**Scale.** Single-drug results are noise. Run a drug set with leave-drug-out fitting of the scorer (4.3).
+
+**Arms** (each is an entry point or toggle on the same pipeline):
+
+| Arm | Description |
+|---|---|
+| A. Web search only | v2 baseline, retained |
+| B. Vector only | skip graph stages; open literature search |
+| C. Graph features only | stages 1-4.3 with no LLM; top 10 by score |
+| D. Graph + LLM judge, mask mode | the proposed system, clean read |
+| E. Graph + LLM judge, open mode | recovery |
+| F. D + tool loop / refute | measures the optional stages |
+| G. Similar-drug or KGE or TxGNN only | external-style baseline |
+
+C vs D isolates the LLM's contribution. G tests whether the graph reasoning adds anything over standard link prediction.
+
+---
+
+## 8. Research basis
+
+Read from abstracts only; none of these was reproduced here.
+
+| Work | Idea used |
+|---|---|
+| K-Paths (arXiv 2502.13344) | Diverse K-shortest loopless drug-to-disease paths as LLM context; training-free; zero-shot gains on drug repurposing |
+| DrugKLM (arXiv 2604.19815) | KG structure plus LLM mechanistic reasoning; guards against ranking well-connected rather than plausible candidates; beats TxGNN on its benchmarks |
+| TxGNN (Nature Medicine) | Zero-shot GNN prior; evaluation arm G |
+| DrugMCTS (arXiv 2507.07426), ESCARGOT (PMC12326721) | Iterative, feedback-driven retrieval; LLM-issued graph queries (basis of 4.6) |
+| RareAgent (arXiv 2510.05764) | Adversarial support-versus-refute evidence building (basis of the refute pass) |
+| DeepRoot (arXiv 2606.15931) | Tool-using LLMs without KG verification hallucinate evidence on most claims; KG-verified claims much less (basis of 4.8) |
+| UniD3, DrugReX | LLM extraction of drug-disease triples from PubMed; a route to add treats / no-effect / contraindicated edges |
+| Topology-bias preprint (bioRxiv 2026.01.12.699148) | GNN popularity bias toward high-degree nodes (basis of `degree_penalty`) |
+
+---
+
+## 9. Framework decision
+
+PydanticAI for the LLM calls; stages as plain async functions over typed dataclasses. `pydantic-graph` 2.54 ships a fork/join/decision builder API that is more involved than the node-return-type model the first draft assumed, and this pipeline needs no replay or checkpointing. Revisit if durability or genuinely separate cooperating agents (disease-to-drug direction, clinician-review gates) become requirements. LangGraph remains the better fit in that case.
+
+Observability: PydanticAI's Logfire integration should be enabled so per-stage latency, per-candidate judgment calls and budget use are inspectable.
+
+---
+
+## 10. Implementation plan
+
+**Status (6 November 2026):** phase 0 **done**. Phase 1 **done in code, not yet exercised end to end** (specs in `sbd/feature-disease-canonicalization/` and `sbd/feature-indication-masking/`; offline checks pass; needs a re-ingest of each drug to take effect). Phase 1 limits found: only some resolved diseases carry a MeSH id (HP/EFO phenotype records often have none, so those still fall back to name matching), and sibling concepts are not clustered, only their ancestors are stored.
+
+| Phase | Scope | Fixes |
+|---|---|---|
+| 0 | Quick fixes in place: aggregate per disease and rank before `LIMIT`; remove the DisGeNET override and `gene_pathway_found` sort; merge duplicate diseases by normalized name as a stopgap; single `rank_key` for table and metrics; strip the "(known indication)" name suffix | D1, D2, D5, D6 |
+| 1 | Ingestion: store disease xrefs and ancestors; concept merge; `INDICATED_FOR` mask flag | D3, D8 |
+| 2 | Batch evaluation over a drug set; mask/open modes; Recall@50, AUPRC, AUROC on the internal pool; log `_match_tier` | D7, D10 |
+| 3 | Feature scorer; arm C (no LLM) and arm G baselines | D4 (partly) |
+| 4 | Pointwise LLM judge with chunk-ID citations; 10-answer cap and known-indication cap; deterministic SelfCheck | D9, D10, D11 |
+| 5 | K-Paths and similar-drug sources (needs broader ingestion) | recall |
+| 6 | Tool loop and refute pass; evaluate as arm F | optional |
+
+Spec-based development applies (`CLAUDE.md`): each phase from 1 onward gets an `sbd/feature-<name>/` chain before code. Phase 0 is bug fixes and does not.
+
+---
+
+## 11. Open questions
+
+1. Does the graph hold enough drugs for `similar_drugs` (4.1)? If not, is broader ingestion or loading PrimeKG as a base graph in scope?
+2. **Answered:** `normalized_score` on `INDICATED_FOR` edges is the OpenTargets `maxClinicalStage` mapped to 0-1 (APPROVAL 1.0, PHASE_3 0.8, ... EARLY_PHASE_1 0.2), so `clinical_phase` is available as a feature. Note the client also truncates indications to the first 50 rows (`max_indications=50`), so "50 known indications" is a cap, not the true count, and includes Phase 1-3 candidates, not only approvals.
+3. Source of direction of effect (`direction_ok`): OpenTargets genetic evidence with effect direction, or literature extraction? If neither is ingested, the feature stays `null`.
+4. Default `known_cap`: 5 of 10, or zero in the user-facing output with known indications used only as an internal signal?
+5. Should the refute pass be on by default, or only after the evaluation shows judge over-confidence?
+6. MONDO-to-MeSH coverage: if cross-references are incomplete, add EFO/UMLS before the fuzzy fallback, or accept a lower ID-match rate?
+
+---
+
+*Revision 2 of DrugDiseaseGraphRag's agent layer. Builds on `hybrid-graphrag-architecture.md` (29 September 2026), the v2 agent in `DrugDiseasePrevImpl`, and a review of the shipped v1 pipeline on 6 November 2026.*
